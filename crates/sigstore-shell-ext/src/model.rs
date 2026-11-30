@@ -1,34 +1,8 @@
 use crate::links::{
     attestation_url, commit_url, log_entry_url, run_url, short_commit, workflow_url, Link,
 };
-use provenance_core::{valid_repo, verdict_text, ClaimError, Identity, Report, Status};
-
-/// What the file says about itself. Never trusted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Claim {
-    Absent,
-    Repo(String),
-    Invalid(String),
-    Unreadable,
-}
-
-impl Claim {
-    pub fn from_read(read: Result<Option<String>, ClaimError>) -> Self {
-        match read {
-            Ok(None) => Self::Absent,
-            Ok(Some(c)) if valid_repo(&c) => Self::Repo(c),
-            Ok(Some(c)) => Self::Invalid(c),
-            Err(_) => Self::Unreadable,
-        }
-    }
-
-    pub fn repo(&self) -> Option<&str> {
-        match self {
-            Self::Repo(r) => Some(r),
-            _ => None,
-        }
-    }
-}
+pub use provenance_core::Claim;
+use provenance_core::{verdict_text, Identity, Report, Status};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -356,7 +330,7 @@ fn claim_parts(claim: &Claim) -> (String, String) {
             String::new(),
             "No provenance information in this file.".into(),
         ),
-        Claim::Unreadable => (
+        Claim::Unreadable(_) => (
             String::new(),
             "No provenance information in this file (could not read it).".into(),
         ),
@@ -730,7 +704,10 @@ mod tests {
             Claim::Invalid("a/../b".into())
         );
         let err = provenance_core::read_claim(b"MZ").unwrap_err();
-        assert_eq!(Claim::from_read(Err(err)), Claim::Unreadable);
+        assert_eq!(
+            Claim::from_read(Err(err.clone())),
+            Claim::Unreadable(err.to_string())
+        );
     }
 
     #[test]

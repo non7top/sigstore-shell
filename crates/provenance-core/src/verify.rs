@@ -1,5 +1,3 @@
-use crate::claim::read_claim_file;
-use crate::github::valid_repo;
 use crate::identity::Identity;
 use crate::provider::{Provider, ProviderError, RateLimit};
 use serde::{Deserialize, Serialize};
@@ -216,26 +214,25 @@ pub async fn verify_file(
     root: &TrustedRoot,
     root_source: TrustRootSource,
 ) -> Result<Report, String> {
-    let digest_hex = crate::sha256_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let subject = crate::Subject::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut notes = Vec::new();
 
-    let claimed_repo = match read_claim_file(path) {
-        Ok(claim) => claim,
-        Err(e) => {
-            notes.push(e.to_string());
-            None
-        }
-    };
-    if let Some(claim) = &claimed_repo {
-        if !valid_repo(claim) {
+    let claimed_repo = match subject.claim() {
+        crate::Claim::Repo(r) => Some(r.clone()),
+        crate::Claim::Invalid(claim) => {
             notes.push(format!(
                 "embedded claim '{claim}' is not an owner/repo; ignoring it"
             ));
+            None
         }
-    }
-    let claimed_repo = claimed_repo.filter(|c| valid_repo(c));
+        crate::Claim::Unreadable(e) => {
+            notes.push(e.clone());
+            None
+        }
+        crate::Claim::Absent => None,
+    };
     verify_digest(
-        &digest_hex,
+        subject.digest(),
         claimed_repo,
         notes,
         options,
@@ -1139,5 +1136,27 @@ mod tests {
         let mut verified_rep = rep_conflict;
         verified_rep.status = Status::Verified;
         assert!(verified_rep.claim_overridden());
+    }
+
+    #[tokio::test]
+    async fn unreadable_claim_preserves_error_note_in_verify_file() {
+        let dir = std::env::temp_dir().join(format!("pc-unreadable-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bad_mz.exe");
+        std::fs::write(&file, b"MZ_bad_header").unwrap();
+
+        let (root, src) = load_embedded_root().unwrap();
+        let providers: Vec<Box<dyn Provider>> = vec![];
+        let report = verify_file(&file, &Options::default(), &providers, &root, src)
+            .await
+            .unwrap();
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("not a readable PE file")),
+            "expected note about unreadable PE file, got: {:?}",
+            report.notes
+        );
     }
 }

@@ -12,13 +12,15 @@ mod identity;
 mod pe;
 mod provider;
 mod rekor;
+pub mod settings;
+mod subject;
 mod verify;
 mod web_bundle;
 mod zone;
 
 pub use bundle_file::BundleFile;
 pub use claim::{
-    bundle_link_file, read_bundle_url, read_bundle_url_file, read_claim, read_claim_file,
+    bundle_link_file, read_bundle_url, read_bundle_url_file, read_claim, read_claim_file, Claim,
     ClaimError,
 };
 pub use claim_format::{ELF_NOTE_NAME, ELF_NOTE_TYPE, ELF_SECTION, PE_KEY};
@@ -30,8 +32,10 @@ pub use identity::Identity;
 pub use pe::fixture;
 pub use provider::{Fetched, Provider, ProviderError, RateLimit, StoredBundle};
 pub use rekor::RekorProvider;
+pub use settings::Settings;
 pub use sigstore_verify::trust_root::TrustedRoot;
 pub use sigstore_verify::types::Bundle;
+pub use subject::Subject;
 pub use verify::{
     load_embedded_root, load_trusted_root, load_trusted_root_offline,
     load_trusted_root_offline_with_policy, load_trusted_root_with_policy, verdict_text,
