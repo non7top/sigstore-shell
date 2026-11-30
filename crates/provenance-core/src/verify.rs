@@ -843,6 +843,75 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn partial_download_failure_with_mismatching_bundle_is_lookup_failed() {
+        struct PartialFail;
+        #[async_trait::async_trait]
+        impl Provider for PartialFail {
+            fn name(&self) -> &'static str {
+                "github"
+            }
+            async fn fetch(&self, _: &str, _: Option<&str>) -> Result<Fetched, ProviderError> {
+                let bundle = Bundle::from_json(include_str!(
+                    "../tests/fixtures/cli-2.102.0-windows-amd64-zip.bundle.json"
+                ))
+                .unwrap();
+                Ok(Fetched {
+                    bundles: vec![bundle],
+                    failures: vec!["could not download an attestation: HTTP 503".into()],
+                    ..Fetched::default()
+                })
+            }
+        }
+        let root = load_embedded_root().unwrap().0;
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(PartialFail)];
+        let r = verify_digest(
+            DIGEST,
+            Some("other/repo".into()),
+            vec![],
+            &Options::default(),
+            &providers,
+            &root,
+            TrustRootSource::Embedded,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, Status::LookupFailed);
+    }
+
+    #[tokio::test]
+    async fn message_signature_bundle_with_repo_says_signed_by_not_built_by() {
+        let bundle = Bundle::from_json(include_str!(
+            "../tests/fixtures/SHA256SUMS.cosign.bundle"
+        ))
+        .unwrap();
+        let digest = "d514b7ce1e3d3d82647a0c312c114a544edd52b2afd134eb3b93c77b5c5c7a33";
+        let provider = crate::StoredBundle::new("github", bundle, None);
+        let root = load_embedded_root().unwrap().0;
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(provider)];
+        let r = verify_digest(
+            digest,
+            Some("non7top/sigstore-shell".into()),
+            vec![],
+            &Options::default(),
+            &providers,
+            &root,
+            TrustRootSource::Embedded,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, Status::Verified);
+        let text = verdict_text(&r, None).unwrap();
+        assert!(
+            !text.contains("built by"),
+            "message signature should not say built by: {text}"
+        );
+        assert!(
+            text.contains("Signed by") && text.contains("not build provenance"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn other_statuses_have_no_shared_verdict_text() {
         let r = Report {

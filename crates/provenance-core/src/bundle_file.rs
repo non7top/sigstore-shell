@@ -194,15 +194,8 @@ mod tests {
         let r = verify_file(&file, &Options::default(), &sidecar, &root, source)
             .await
             .unwrap();
-        assert_eq!(r.status, Status::NoAttestation);
-        assert!(r
-            .notes
-            .iter()
-            .any(|n| n.contains("ignored a bundle beside the file")));
-        assert!(!r
-            .notes
-            .iter()
-            .any(|n| n.contains("attestation did not verify")));
+        // A sidecar for other bytes must fail verification, not end as neutral NoAttestation (#96)
+        assert_eq!(r.status, Status::VerificationFailed);
 
         let chosen: Vec<Box<dyn Provider>> =
             vec![Box::new(BundleFile::new(dir.join("app.exe.sigstore")))];

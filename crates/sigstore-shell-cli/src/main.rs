@@ -233,6 +233,14 @@ mod tests {
     }
 
     #[test]
+    fn verified_with_overridden_repo_does_not_exit_0() {
+        let mut rep = report(Status::Verified, Some("attacker/repo"));
+        rep.claimed_repo = Some("victim/repo".to_string());
+        // A verified result for an overridden repo must NOT exit 0 (#103)
+        assert_ne!(exit_code(&rep), 0);
+    }
+
+    #[test]
     fn verified_with_nothing_expected_does_not_exit_0() {
         assert_eq!(
             exit_code(&report(Status::Verified, None)),
