@@ -8,9 +8,9 @@ const SIDECAR_SUFFIXES: [&str; 2] = [".sigstore", ".cosign.bundle"];
 /// Bundles read from files on disk. They are only candidates: they go through the same
 /// verification as a downloaded one, so a file's name or location proves nothing.
 ///
-/// One the user named (`new`) is strict: a file that cannot be read or does not verify fails the
-/// lookup. Those found by name beside the file (`beside`) are lenient: the user never named them, so
-/// one that is unreadable or is for other bytes is ignored with a note.
+/// One the user named (`new`) is strict: a file that cannot be read fails the lookup.
+/// Those found by name beside the file (`beside`) are lenient during discovery: the user never named
+/// them, so an unreadable file is skipped with a note. Any loaded bundle for other bytes fails verification.
 pub struct BundleFile {
     paths: Vec<PathBuf>,
     lenient: bool,
