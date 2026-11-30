@@ -67,7 +67,7 @@ Findings from an exploration of the sigstore-shell codebase: bugs, inconsistent 
 - Checked: read `beside` and the status chain.
 - Decision: keep `--bundle` and the picker strict; a sidecar found by name is lenient: if it is unreadable or for other bytes it is ignored with a note ("ignored a bundle beside the file that is not for it"), and every existing sidecar is tried. This needs a `lenient()` hook on `Provider` (default false).
 - Checked after the fix: a unit test with a stale sidecar, one with a corrupt first sidecar and a valid second, and a CLI run with a stale `.sigstore` beside a file whose repo GitHub has no attestation for: exit 10 with the note, where `--bundle` with the same file still exits 13.
-- Status: issue #79, fixed in PR #86.
+- Status: issue #79, fixed in PR #86; reversed in #96 (PR #108) to fail closed when a sidecar is for other bytes.
 
 ## 7. "Choose bundle..." reuses an existing sidecar
 

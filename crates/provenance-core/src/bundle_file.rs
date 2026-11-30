@@ -8,9 +8,9 @@ const SIDECAR_SUFFIXES: [&str; 2] = [".sigstore", ".cosign.bundle"];
 /// Bundles read from files on disk. They are only candidates: they go through the same
 /// verification as a downloaded one, so a file's name or location proves nothing.
 ///
-/// One the user named (`new`) is strict: a file that cannot be read or does not verify fails the
-/// lookup. Those found by name beside the file (`beside`) are lenient: the user never named them, so
-/// one that is unreadable or is for other bytes is ignored with a note.
+/// One the user named (`new`) is strict: a file that cannot be read fails the lookup.
+/// Those found by name beside the file (`beside`) are lenient during discovery: the user never named
+/// them, so an unreadable file is skipped with a note. Any loaded bundle for other bytes fails verification.
 pub struct BundleFile {
     paths: Vec<PathBuf>,
     lenient: bool,
@@ -183,7 +183,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sidecar_for_other_bytes_is_noted_and_ignored_but_a_chosen_bundle_still_fails() {
+    async fn a_sidecar_for_other_bytes_fails_verification_and_a_chosen_bundle_still_fails() {
         let dir = scratch("stale");
         let file = dir.join("app.exe");
         std::fs::write(&file, b"x").unwrap();
@@ -194,15 +194,8 @@ mod tests {
         let r = verify_file(&file, &Options::default(), &sidecar, &root, source)
             .await
             .unwrap();
-        assert_eq!(r.status, Status::NoAttestation);
-        assert!(r
-            .notes
-            .iter()
-            .any(|n| n.contains("ignored a bundle beside the file")));
-        assert!(!r
-            .notes
-            .iter()
-            .any(|n| n.contains("attestation did not verify")));
+        // A sidecar for other bytes must fail verification, not end as neutral NoAttestation (#96)
+        assert_eq!(r.status, Status::VerificationFailed);
 
         let chosen: Vec<Box<dyn Provider>> =
             vec![Box::new(BundleFile::new(dir.join("app.exe.sigstore")))];

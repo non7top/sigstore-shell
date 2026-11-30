@@ -40,12 +40,22 @@ enum Cli {
 /// Exit code for "verified, but no repo was expected": the signature is valid, yet nothing was
 /// compared with it, so a script that tests for 0 must not read it as a provenance check.
 const EXIT_UNCONSTRAINED: u8 = 15;
+/// Exit code for "verified, but the file embedded a different repo claim than the verified attestation".
+const EXIT_CLAIM_OVERRIDDEN: u8 = 16;
+/// Exit code for "verified, but the signature is a plain message signature, not build provenance".
+const EXIT_SIGNATURE_ONLY: u8 = 17;
 
 fn unconstrained(report: &Report) -> bool {
     report.status == Status::Verified && report.queried_repo.is_none()
 }
 
 fn exit_code(report: &Report) -> u8 {
+    if report.claim_overridden() {
+        return EXIT_CLAIM_OVERRIDDEN;
+    }
+    if report.signature_only() {
+        return EXIT_SIGNATURE_ONLY;
+    }
     if unconstrained(report) {
         return EXIT_UNCONSTRAINED;
     }
@@ -75,6 +85,16 @@ fn print_text(report: &Report) {
         }
     };
     println!("{headline}");
+    if report.claim_overridden() {
+        println!(
+            "CLAIM OVERRIDDEN: this file claims a different repo than the verified attestation (exit {EXIT_CLAIM_OVERRIDDEN})"
+        );
+    }
+    if report.signature_only() {
+        println!(
+            "NOT BUILD PROVENANCE: this is a signature on this file, not build provenance (exit {EXIT_SIGNATURE_ONLY})"
+        );
+    }
     if unconstrained(report) {
         println!(
             "NOT CONSTRAINED: no repo was expected, so the signer was compared with nothing (exit {EXIT_UNCONSTRAINED}); pass --repo owner/repo to check it"
@@ -218,6 +238,8 @@ mod tests {
             queried_repo: queried_repo.map(str::to_string),
             provider: None,
             identity: None,
+            is_provenance: true,
+            claim_conflict: false,
             attestation_id: None,
             log_index: None,
             rate_limit: None,
@@ -233,11 +255,27 @@ mod tests {
     }
 
     #[test]
+    fn verified_with_overridden_repo_does_not_exit_0() {
+        let mut rep = report(Status::Verified, Some("attacker/repo"));
+        rep.claimed_repo = Some("victim/repo".to_string());
+        rep.claim_conflict = true;
+        // A verified result for an overridden repo must NOT exit 0 (#103)
+        assert_ne!(exit_code(&rep), 0);
+    }
+
+    #[test]
     fn verified_with_nothing_expected_does_not_exit_0() {
         assert_eq!(
             exit_code(&report(Status::Verified, None)),
             EXIT_UNCONSTRAINED
         );
+    }
+
+    #[test]
+    fn verified_signature_only_does_not_exit_0() {
+        let mut rep = report(Status::Verified, Some("o/r"));
+        rep.is_provenance = false;
+        assert_eq!(exit_code(&rep), EXIT_SIGNATURE_ONLY);
     }
 
     #[test]
