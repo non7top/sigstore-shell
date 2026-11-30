@@ -48,10 +48,6 @@ const EXIT_CLAIM_OVERRIDDEN: u8 = 16;
 /// Exit code for "verified, but the signature is a plain message signature, not build provenance".
 const EXIT_SIGNATURE_ONLY: u8 = 17;
 
-fn unconstrained(report: &Report) -> bool {
-    report.status == Status::Verified && report.queried_repo.is_none()
-}
-
 fn exit_code(report: &Report) -> u8 {
     if report.claim_overridden() {
         return EXIT_CLAIM_OVERRIDDEN;
@@ -59,7 +55,7 @@ fn exit_code(report: &Report) -> u8 {
     if report.signature_only() {
         return EXIT_SIGNATURE_ONLY;
     }
-    if unconstrained(report) {
+    if report.unconstrained() {
         return EXIT_UNCONSTRAINED;
     }
     match report.status {
@@ -98,7 +94,7 @@ fn print_text(report: &Report) {
             "NOT BUILD PROVENANCE: this is a signature on this file, not build provenance (exit {EXIT_SIGNATURE_ONLY})"
         );
     }
-    if unconstrained(report) {
+    if report.unconstrained() {
         println!(
             "NOT CONSTRAINED: no repo was expected, so the signer was compared with nothing (exit {EXIT_UNCONSTRAINED}); pass --repo owner/repo to check it"
         );
@@ -270,10 +266,9 @@ mod tests {
 
     #[test]
     fn verified_with_nothing_expected_does_not_exit_0() {
-        assert_eq!(
-            exit_code(&report(Status::Verified, None)),
-            EXIT_UNCONSTRAINED
-        );
+        let r = report(Status::Verified, None);
+        assert!(r.unconstrained());
+        assert_eq!(exit_code(&r), EXIT_UNCONSTRAINED);
     }
 
     #[test]

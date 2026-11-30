@@ -425,7 +425,9 @@ fn done_view(report: &Report, claim: &Claim, env: &Env) -> Done {
         Status::Verified => {
             // Green says "built by this repo"; a certificate without a repo or a plain message signature only signs the file.
             let names_repo = report.identity.as_ref().is_some_and(|i| i.repo.is_some());
-            outcome = if names_repo && report.is_provenance {
+            outcome = if report.unconstrained() {
+                Outcome::Neutral
+            } else if names_repo && report.is_provenance {
                 Outcome::Good
             } else {
                 Outcome::Neutral
@@ -1409,7 +1411,7 @@ mod tests {
         });
         let v = view(&Claim::Absent, &State::Done(Box::new(r)), false);
         assert_eq!(v.outcome, Outcome::Neutral);
-        assert!(v.headline.contains("no repository was expected"));
+        assert!(v.headline.contains("no repo was expected"));
     }
 
     #[test]

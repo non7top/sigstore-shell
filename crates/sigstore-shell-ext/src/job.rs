@@ -114,8 +114,8 @@ where
     .await
 }
 
-/// A cached bundle is verified again offline (`load_root(true)`) and only then used. An entry that
-/// does not verify is deleted and the lookup goes online (`load_root(false)`).
+/// A cached bundle is used as fallback only when the live lookup cannot answer.
+/// When offline, it is re-verified (`load_root(true)`). An entry that does not verify is deleted.
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve<F, Fut>(
     sha: &str,
@@ -131,47 +131,109 @@ where
     F: Fn(bool) -> Fut,
     Fut: Future<Output = Result<(TrustedRoot, TrustRootSource), String>>,
 {
-    if let (Some(cache), false) = (cache, refresh) {
-        if let Some(report) = from_cache(cache, sha, claimed, &load_root).await {
-            return Ok(report);
-        }
-    }
+    let provider_names: Vec<&str> = providers.iter().map(|p| p.name()).collect();
 
-    progress(Phase::Lookup);
-    let lookup = async {
-        let (root, source) = load_root(false).await?;
-        verify_digest_keeping_bundle(
-            sha,
-            claimed.map(str::to_string),
-            Vec::new(),
-            &Options::default(),
-            providers,
-            &root,
-            source,
-        )
-        .await
-    };
-    let (report, bundle) = tokio::select! {
-        r = lookup => r.map_err(JobError::Failed)?,
-        () = cancelled(cancel) => return Err(JobError::Cancelled),
-    };
-    if let Some(cache) = cache {
-        remember(cache, &report, bundle.as_ref());
+    if !refresh {
+        progress(Phase::Lookup);
+        let lookup = async {
+            let (root, source) = load_root(false).await?;
+            verify_digest_keeping_bundle(
+                sha,
+                claimed.map(str::to_string),
+                Vec::new(),
+                &Options::default(),
+                providers,
+                &root,
+                source,
+            )
+            .await
+        };
+
+        let live_res = tokio::select! {
+            r = lookup => r,
+            () = cancelled(cancel) => return Err(JobError::Cancelled),
+        };
+
+        match live_res {
+            Ok((report, bundle)) => {
+                if matches!(report.status, Status::Verified | Status::Mismatch) {
+                    if let Some(cache) = cache {
+                        remember(cache, &report, bundle.as_ref(), &provider_names);
+                    }
+                    return Ok(report);
+                }
+                if report.status == Status::NoAttestation {
+                    if let Some(cache) = cache {
+                        let _ = cache.remove(sha);
+                    }
+                    return Ok(report);
+                }
+                // Status::LookupFailed or other failure. Try cache fallback.
+                if let Some(cache) = cache {
+                    if let Some(mut cached) =
+                        from_cache(cache, sha, claimed, &provider_names, &load_root).await
+                    {
+                        cached
+                            .notes
+                            .push(provenance_core::CACHED_FALLBACK_NOTE.to_string());
+                        return Ok(cached);
+                    }
+                }
+                return Ok(report);
+            }
+            Err(e) => {
+                // Online root or connection failed. Try cache fallback.
+                if let Some(cache) = cache {
+                    if let Some(mut cached) =
+                        from_cache(cache, sha, claimed, &provider_names, &load_root).await
+                    {
+                        cached
+                            .notes
+                            .push(provenance_core::CACHED_FALLBACK_NOTE.to_string());
+                        return Ok(cached);
+                    }
+                }
+                return Err(JobError::Failed(e));
+            }
+        }
+    } else {
+        progress(Phase::Lookup);
+        let lookup = async {
+            let (root, source) = load_root(false).await?;
+            verify_digest_keeping_bundle(
+                sha,
+                claimed.map(str::to_string),
+                Vec::new(),
+                &Options::default(),
+                providers,
+                &root,
+                source,
+            )
+            .await
+        };
+        let (report, bundle) = tokio::select! {
+            r = lookup => r.map_err(JobError::Failed)?,
+            () = cancelled(cancel) => return Err(JobError::Cancelled),
+        };
+        if let Some(cache) = cache {
+            remember(cache, &report, bundle.as_ref(), &provider_names);
+        }
+        Ok(report)
     }
-    Ok(report)
 }
 
 async fn from_cache<F, Fut>(
     cache: &Cache,
     sha: &str,
     claimed: Option<&str>,
+    providers: &[&str],
     load_root: &F,
 ) -> Option<Report>
 where
     F: Fn(bool) -> Fut,
     Fut: Future<Output = Result<(TrustedRoot, TrustRootSource), String>>,
 {
-    let stored = cache.get(sha, claimed, now_secs())?;
+    let stored = cache.get(sha, claimed, providers, now_secs())?;
     // Without a usable root the entry cannot be judged, so it is left alone for a later try.
     let (root, source) = load_root(true).await.ok()?;
     let from_disk: Vec<Box<dyn Provider>> = vec![Box::new(StoredBundle::new(
@@ -203,7 +265,12 @@ where
 
 /// Only a bundle that just verified is stored; a definite "none" drops what was kept. A cache that
 /// cannot be written only costs a repeat lookup.
-fn remember(cache: &Cache, report: &Report, bundle: Option<&provenance_core::Bundle>) {
+fn remember(
+    cache: &Cache,
+    report: &Report,
+    bundle: Option<&provenance_core::Bundle>,
+    providers: &[&str],
+) {
     match (report.status, bundle) {
         // A bundle file stays on disk where the user keeps it, and a web bundle is fetched from the
         // address the file names on every check; the cache is for what GitHub and Rekor returned.
@@ -221,6 +288,7 @@ fn remember(cache: &Cache, report: &Report, bundle: Option<&provenance_core::Bun
                 &report.file_sha256,
                 report.queried_repo.as_deref(),
                 report.provider.as_deref().unwrap_or("github"),
+                providers,
                 report.attestation_id,
                 bundle,
                 now_secs(),
@@ -292,7 +360,7 @@ mod tests {
     #[async_trait::async_trait]
     impl Provider for Panics {
         fn name(&self) -> &'static str {
-            "panics"
+            "github"
         }
         async fn fetch(&self, _: &str, _: Option<&str>) -> Result<Fetched, ProviderError> {
             panic!("a cache hit must not ask a provider");
@@ -324,8 +392,30 @@ mod tests {
 
     /// Fails the test if anything needs the network-backed trust root.
     async fn offline_root(offline: bool) -> Result<(TrustedRoot, TrustRootSource), String> {
-        assert!(offline, "tried to load the trust root over the network");
+        if !offline {
+            return Err("offline: no online root".to_string());
+        }
         load_embedded_root()
+    }
+
+    struct FailsWithRateLimit(u64);
+
+    #[async_trait::async_trait]
+    impl Provider for FailsWithRateLimit {
+        fn name(&self) -> &'static str {
+            "github"
+        }
+        async fn fetch(&self, _: &str, _: Option<&str>) -> Result<Fetched, ProviderError> {
+            Err(ProviderError::Failed {
+                message: "rate limit exceeded".into(),
+                rate_limit: Some(provenance_core::RateLimit {
+                    limit: Some(60),
+                    remaining: Some(self.0),
+                    reset_epoch: Some(1700000000),
+                    resource: None,
+                }),
+            })
+        }
     }
 
     fn rt() -> tokio::runtime::Runtime {
@@ -368,7 +458,15 @@ mod tests {
     fn seed(cache: &Cache, sha: &str, repo: Option<&str>, fetched_at: u64) {
         let bundle = Bundle::from_json(BUNDLE).unwrap();
         cache
-            .put(sha, repo, "github", Some(53_806_567), &bundle, fetched_at)
+            .put(
+                sha,
+                repo,
+                "github",
+                &["github"],
+                Some(53_806_567),
+                &bundle,
+                fetched_at,
+            )
             .unwrap();
     }
 
@@ -404,10 +502,13 @@ mod tests {
         assert!(!first.notes.iter().any(|n| n.starts_with(CACHED_NOTE)));
         assert!(entry_file(&dir.join("cache"), SHA).exists());
 
-        let second = resolve_with(SHA, Some("cli/cli"), false, &cache, &providers, root);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let failing: Vec<Box<dyn Provider>> = vec![Box::new(FailsWithRateLimit(0))];
+        let second = resolve_with(SHA, Some("cli/cli"), false, &cache, &failing, root);
         assert_eq!(second.status, Status::Verified);
-        assert!(second.notes.iter().any(|n| n.starts_with(CACHED_NOTE)));
+        assert!(second
+            .notes
+            .iter()
+            .any(|n| n == provenance_core::CACHED_FALLBACK_NOTE));
         assert_eq!(second.identity.unwrap().repo.as_deref(), Some("cli/cli"));
         assert_eq!(second.attestation_id, Some(53_806_567));
         assert_eq!(second.log_index, Some(3_010_358_693));
@@ -432,6 +533,10 @@ mod tests {
             offline_root,
         );
         assert_eq!(r.status, Status::Verified);
+        assert!(r
+            .notes
+            .iter()
+            .any(|n| n == provenance_core::CACHED_FALLBACK_NOTE));
         assert_eq!(
             r.identity.unwrap().commit.as_deref(),
             Some("fc4b137cdef0a6bd28fd461b7cf9c84a5812a8cd")
@@ -454,6 +559,10 @@ mod tests {
             offline_root,
         );
         assert_eq!(r.status, Status::Mismatch);
+        assert!(r
+            .notes
+            .iter()
+            .any(|n| n == provenance_core::CACHED_FALLBACK_NOTE));
         assert_eq!(r.identity.unwrap().repo.as_deref(), Some("cli/cli"));
         assert!(entry_file(&dir.join("cache"), SHA).exists());
         std::fs::remove_dir_all(dir).unwrap();
@@ -501,7 +610,6 @@ mod tests {
         let cache = Cache::new(dir.join("cache"));
         seed(&cache, SHA, Some("cli/cli"), now_secs());
         edit_entry(&dir.join("cache"), SHA, |v| {
-            v["provider"] = "rekor-v1".into();
             v["attestation_id"] = 1.into();
         });
         let providers: Vec<Box<dyn Provider>> = vec![Box::new(Panics)];
@@ -514,6 +622,10 @@ mod tests {
             offline_root,
         );
         assert_eq!(r.status, Status::Verified);
+        assert!(r
+            .notes
+            .iter()
+            .any(|n| n == provenance_core::CACHED_FALLBACK_NOTE));
         assert_eq!(r.identity.unwrap().repo.as_deref(), Some("cli/cli"));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -575,7 +687,9 @@ mod tests {
         let r = resolve_with(SHA, Some("cli/cli"), false, &cache, &providers, root);
         assert_eq!(r.status, Status::Verified);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(cache.get(SHA, Some("cli/cli"), now_secs()).is_some());
+        assert!(cache
+            .get(SHA, Some("cli/cli"), &["github"], now_secs())
+            .is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -590,7 +704,9 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(r.status, Status::Verified);
         assert!(!r.notes.iter().any(|n| n.starts_with(CACHED_NOTE)));
-        let stored = cache.get(SHA, Some("cli/cli"), now_secs()).unwrap();
+        let stored = cache
+            .get(SHA, Some("cli/cli"), &["github"], now_secs())
+            .unwrap();
         assert!(stored.fetched_at > old);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -918,6 +1034,7 @@ mod tests {
                 searched: vec![],
             },
             Some(&Bundle::from_json(BUNDLE).unwrap()),
+            &["github"],
         );
         let cancel = AtomicBool::new(false);
         let (providers, _) = counting(serves_nothing);
@@ -935,5 +1052,81 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, JobError::Failed("TUF root load failed".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_lookup_fails_with_rate_limit_zero_serves_cached_fallback_with_fallback_note_and_headline(
+    ) {
+        let dir = tmp("rate-limit-fallback");
+        let cache = Cache::new(dir.join("cache"));
+        seed(&cache, SHA, Some("cli/cli"), now_secs());
+
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(FailsWithRateLimit(0))];
+        let r = resolve_with(SHA, Some("cli/cli"), false, &cache, &providers, root);
+        assert_eq!(r.status, Status::Verified);
+        assert!(r.is_cached_fallback());
+        assert!(r
+            .notes
+            .iter()
+            .any(|n| n == provenance_core::CACHED_FALLBACK_NOTE));
+        let headline = provenance_core::verdict_text(&r, Some("cli/cli")).unwrap();
+        assert!(headline.starts_with("Cached answer (live lookup failed):"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn live_lookup_answers_no_attestation_deletes_cached_entry() {
+        let dir = tmp("no-attestation-evicts");
+        let cache = Cache::new(dir.join("cache"));
+        seed(&cache, SHA, Some("cli/cli"), now_secs());
+        assert!(entry_file(&dir.join("cache"), SHA).exists());
+
+        let (providers, calls) = counting(serves_nothing);
+        let r = resolve_with(SHA, Some("cli/cli"), false, &cache, &providers, root);
+        assert_eq!(r.status, Status::NoAttestation);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!entry_file(&dir.join("cache"), SHA).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn provider_set_mismatch_invalidates_cache_between_rekor_enabled_and_disabled() {
+        let dir = tmp("provider-set-mismatch");
+        let cache = Cache::new(dir.join("cache"));
+        let bundle = Bundle::from_json(BUNDLE).unwrap();
+        cache
+            .put(
+                SHA,
+                Some("cli/cli"),
+                "github",
+                &["github", "rekor-v1"],
+                Some(53_806_567),
+                &bundle,
+                now_secs(),
+            )
+            .unwrap();
+
+        // Rekor disabled: miss
+        assert!(cache
+            .get(SHA, Some("cli/cli"), &["github"], now_secs())
+            .is_none());
+        // Rekor enabled: hit
+        assert!(cache
+            .get(SHA, Some("cli/cli"), &["github", "rekor-v1"], now_secs())
+            .is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refresh_true_skips_cache_even_when_live_fails() {
+        let dir = tmp("refresh-skips-fallback");
+        let cache = Cache::new(dir.join("cache"));
+        seed(&cache, SHA, Some("cli/cli"), now_secs());
+
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(FailsWithRateLimit(0))];
+        let r = resolve_with(SHA, Some("cli/cli"), true, &cache, &providers, root);
+        assert_eq!(r.status, Status::LookupFailed);
+        assert!(!r.is_cached_fallback());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
