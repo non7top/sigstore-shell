@@ -1,6 +1,33 @@
-use crate::{elf, pe};
+use crate::{elf, pe, valid_repo};
 
-#[derive(Debug, thiserror::Error)]
+/// What the file says about itself. Never trusted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claim {
+    Absent,
+    Repo(String),
+    Invalid(String),
+    Unreadable(String),
+}
+
+impl Claim {
+    pub fn from_read(read: Result<Option<String>, ClaimError>) -> Self {
+        match read {
+            Ok(None) => Self::Absent,
+            Ok(Some(c)) if valid_repo(&c) => Self::Repo(c),
+            Ok(Some(c)) => Self::Invalid(c),
+            Err(e) => Self::Unreadable(e.to_string()),
+        }
+    }
+
+    pub fn repo(&self) -> Option<&str> {
+        match self {
+            Self::Repo(r) => Some(r),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
 pub struct ClaimError(String);
 
@@ -38,6 +65,12 @@ pub fn read_bundle_url_file(path: &std::path::Path) -> Result<Option<String>, Cl
 /// The bundle link to try for a file: the one it embeds, else, for a PE with a repo claim and a
 /// `ProductVersion`, the usual release URL guessed from them (see [`guess_release_bundle_url`]).
 pub fn bundle_link_file(path: &std::path::Path) -> Option<String> {
+    if std::fs::metadata(path)
+        .map(|m| m.len() == 0)
+        .unwrap_or(false)
+    {
+        return None;
+    }
     let map = pelite::FileMap::open(path).ok()?;
     let image = map.as_ref();
     if let Ok(Some(url)) = read_bundle_url(image) {
@@ -53,6 +86,12 @@ pub fn bundle_link_file(path: &std::path::Path) -> Option<String> {
 
 /// Like [`read_claim`] but maps the file instead of reading it, so a large exe is not loaded.
 pub fn read_claim_file(path: &std::path::Path) -> Result<Option<String>, ClaimError> {
+    if std::fs::metadata(path)
+        .map(|m| m.len() == 0)
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
     let map =
         pelite::FileMap::open(path).map_err(|e| ClaimError(format!("{}: {e}", path.display())))?;
     read_claim(map.as_ref())
