@@ -1381,6 +1381,15 @@ mod tests {
     }
 
     #[test]
+    fn failed_trust_root_displays_outcome_warn_and_headline() {
+        let err = "could not establish the Sigstore trust root: TUF metadata expired";
+        let s = State::Failed(err.into());
+        let v = view(&Claim::Repo("owner/repo".into()), &s, false);
+        assert_eq!(v.outcome, Outcome::Warn);
+        assert_eq!(v.headline, format!("Could not verify: {err}"));
+    }
+
+    #[test]
     fn time_formatting() {
         assert_eq!(
             format_time("2026-09-30T12:34:56Z"),

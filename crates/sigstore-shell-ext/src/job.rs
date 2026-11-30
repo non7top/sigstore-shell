@@ -877,4 +877,46 @@ mod tests {
         let r = rt().block_on(run(&input, None, &[], root, &cancel, &|_| {}));
         assert!(matches!(r, Err(JobError::Failed(_))));
     }
+
+    #[test]
+    fn when_both_offline_and_online_roots_fail_resolve_returns_job_error_failed() {
+        let dir = tmp("root-fail");
+        let cache = Cache::new(dir.clone());
+        remember(
+            &cache,
+            &Report {
+                status: Status::Verified,
+                file_sha256: SHA.into(),
+                claimed_repo: Some("cli/cli".into()),
+                queried_repo: Some("cli/cli".into()),
+                provider: Some("github".into()),
+                identity: None,
+                is_provenance: true,
+                claim_conflict: false,
+                attestation_id: None,
+                log_index: None,
+                rate_limit: None,
+                trust_root: TrustRootSource::Tuf,
+                notes: vec![],
+                searched: vec![],
+            },
+            Some(&Bundle::from_json(BUNDLE).unwrap()),
+        );
+        let cancel = AtomicBool::new(false);
+        let (providers, _) = counting(serves_nothing);
+        let err = rt()
+            .block_on(resolve(
+                SHA,
+                Some("cli/cli"),
+                false,
+                Some(&cache),
+                &providers,
+                |_| async { Err("TUF root load failed".to_string()) },
+                &cancel,
+                &|_| {},
+            ))
+            .unwrap_err();
+        assert_eq!(err, JobError::Failed("TUF root load failed".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
