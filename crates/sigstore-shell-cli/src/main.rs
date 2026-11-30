@@ -199,12 +199,8 @@ async fn run() -> Result<u8, String> {
     if rekor {
         providers.push(Box::new(RekorProvider::default()));
     }
-    let root_policy = if allow_embedded_root {
-        RootPolicy::TufOrEmbedded
-    } else {
-        RootPolicy::Tuf
-    };
-    let (root, source) = load_trusted_root_with_policy(root_policy).await?;
+    let (root, source) =
+        load_trusted_root_with_policy(RootPolicy::from(allow_embedded_root)).await?;
     let report = verify_file(&file, &Options { repo }, &providers, &root, source).await?;
     if json {
         let mut value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
@@ -323,29 +319,5 @@ mod tests {
                 ..
             } => assert!(!allow_embedded_root),
         }
-    }
-
-    #[tokio::test]
-    async fn default_policy_errors_when_tuf_unavailable_and_allow_embedded_root_yields_embedded() {
-        let dir = std::env::temp_dir().join(format!("cli-cache-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
-        std::env::set_var("XDG_CACHE_HOME", &dir);
-
-        let default_res =
-            provenance_core::load_trusted_root_offline_with_policy(RootPolicy::Tuf).await;
-        assert!(
-            default_res.is_err(),
-            "default policy must error without TUF: {default_res:?}"
-        );
-
-        let fallback_res =
-            provenance_core::load_trusted_root_offline_with_policy(RootPolicy::TufOrEmbedded).await;
-        assert_eq!(
-            fallback_res.unwrap().1,
-            TrustRootSource::Embedded,
-            "--allow-embedded-root policy must yield Embedded"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

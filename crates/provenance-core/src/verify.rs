@@ -68,13 +68,23 @@ pub struct Report {
 }
 
 /// Shown with every result checked against the root compiled into this build.
-pub const EMBEDDED_ROOT_NOTE: &str = "Checked against the Sigstore trust root built into this program, not one fetched from Sigstore's TUF repository; it may be out of date.";
+pub const EMBEDDED_ROOT_NOTE: &str = "Checked against the Sigstore trust root built into this program (because --allow-embedded-root was given), not one fetched from Sigstore's TUF repository; it may be out of date.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RootPolicy {
     #[default]
     Tuf,
     TufOrEmbedded,
+}
+
+impl From<bool> for RootPolicy {
+    fn from(allow_embedded: bool) -> Self {
+        if allow_embedded {
+            Self::TufOrEmbedded
+        } else {
+            Self::Tuf
+        }
+    }
 }
 
 pub async fn load_trusted_root() -> Result<(TrustedRoot, TrustRootSource), String> {
@@ -798,6 +808,12 @@ mod tests {
         let (_, repaired) = load_trusted_root().await.unwrap();
         assert_eq!(repaired, TrustRootSource::Tuf);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn root_policy_from_bool() {
+        assert_eq!(RootPolicy::from(false), RootPolicy::Tuf);
+        assert_eq!(RootPolicy::from(true), RootPolicy::TufOrEmbedded);
     }
 
     #[tokio::test]

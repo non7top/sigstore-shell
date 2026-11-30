@@ -891,6 +891,8 @@ mod tests {
                 queried_repo: Some("cli/cli".into()),
                 provider: Some("github".into()),
                 identity: None,
+                is_provenance: true,
+                claim_conflict: false,
                 attestation_id: None,
                 log_index: None,
                 rate_limit: None,
