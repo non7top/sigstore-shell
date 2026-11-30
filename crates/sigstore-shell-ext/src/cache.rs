@@ -171,6 +171,22 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_writes_do_not_share_temp_file() {
+        let (c, dir) = cache("concurrent");
+        let b = bundle();
+        let tmp_legacy = dir.join(format!("{SHA}.tmp{}", std::process::id()));
+        std::fs::write(&tmp_legacy, b"in-use-by-other-thread").unwrap();
+
+        c.put(SHA, Some("cli/cli"), "github", None, &b, 1000)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(&tmp_legacy).unwrap(),
+            b"in-use-by-other-thread"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn round_trips_a_bundle_that_still_parses_and_serializes_the_same() {
         let (c, dir) = cache("rt");
         put(&c, Some("cli/cli"), 1000);

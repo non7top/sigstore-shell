@@ -1390,6 +1390,29 @@ mod tests {
     }
 
     #[test]
+    fn unconstrained_result_produces_neutral_outcome() {
+        let mut r = report(Status::Verified);
+        r.queried_repo = None;
+        r.claimed_repo = None;
+        r.identity = Some(Identity {
+            repo: Some("owner/repo".into()),
+            owner: Some("owner".into()),
+            workflow: None,
+            commit: None,
+            git_ref: None,
+            signed_at: None,
+            san: None,
+            trigger: None,
+            runner: None,
+            run_url: None,
+            issuer: None,
+        });
+        let v = view(&Claim::Absent, &State::Done(Box::new(r)), false);
+        assert_eq!(v.outcome, Outcome::Neutral);
+        assert!(v.headline.contains("no repository was expected"));
+    }
+
+    #[test]
     fn time_formatting() {
         assert_eq!(
             format_time("2026-09-30T12:34:56Z"),

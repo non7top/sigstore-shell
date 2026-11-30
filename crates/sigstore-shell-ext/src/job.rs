@@ -867,6 +867,23 @@ mod tests {
     }
 
     #[test]
+    fn live_lookup_queried_before_cache_and_cache_used_only_on_failure() {
+        let dir = tmp("live-first");
+        let cache = Cache::new(dir.join("cache"));
+        let (providers, calls) = counting(serves_the_bundle);
+
+        let first = resolve_with(SHA, Some("cli/cli"), false, &cache, &providers, root);
+        assert_eq!(first.status, Status::Verified);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let second = resolve_with(SHA, Some("cli/cli"), false, &cache, &providers, root);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(!second.notes.iter().any(|n| n.starts_with(CACHED_NOTE)));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn missing_file_is_a_failure_not_a_panic() {
         let input = JobInput {
             path: Path::new("/nonexistent/a.exe"),
