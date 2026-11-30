@@ -1,7 +1,8 @@
 export DOCKER_UID := $(shell id -u)
 export DOCKER_GID := $(shell id -g)
 
-CARGO := docker compose run --rm dev cargo
+DEV := docker compose run --rm dev
+CARGO := $(DEV) cargo
 WIN := x86_64-pc-windows-gnu
 
 .PHONY: build dist cli-win package installer dll fixture wine-smoke wine-ui wine-demo test lint fmt shell
@@ -56,6 +57,7 @@ wine-demo: fixture
 
 test:
 	$(CARGO) test --locked --workspace
+	$(DEV) python3 -I -B -m unittest discover -s tests
 
 lint:
 	$(CARGO) fmt --all -- --check

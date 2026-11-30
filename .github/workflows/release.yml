@@ -10,6 +10,11 @@ on:
       tag:
         description: 'Release tag to (re)build and publish, e.g. v0.2.0'
         required: true
+      allow_commit_mismatch:
+        description: 'Deliberately rebuild a newer commit than the tagged commit'
+        type: boolean
+        default: false
+        required: false
 
 jobs:
   # Tags made with GITHUB_TOKEN don't trigger `push: tags`, so this runs after
@@ -20,6 +25,7 @@ jobs:
     outputs:
       tag: ${{ steps.find_tag.outputs.tag }}
       tag_commit: ${{ steps.find_tag.outputs.tag_commit }}
+      allow_commit_mismatch: ${{ steps.find_tag.outputs.allow_commit_mismatch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,16 +38,28 @@ jobs:
       - name: Find a release tag pointing at this commit
         id: find_tag
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_ALLOW_COMMIT_MISMATCH: ${{ inputs.allow_commit_mismatch }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+            if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::'$TAG' is not a release tag like v1.2.3"
+              exit 1
+            fi
+            ALLOW_COMMIT_MISMATCH="$INPUT_ALLOW_COMMIT_MISMATCH"
           else
             # No match is the normal case for a non-release merge; || true keeps -e from failing it.
             TAG=$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+            ALLOW_COMMIT_MISMATCH="false"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "allow_commit_mismatch=$ALLOW_COMMIT_MISMATCH" >> "$GITHUB_OUTPUT"
           if [ -n "$TAG" ]; then
-            echo "tag_commit=$(git rev-parse "refs/tags/$TAG^{commit}")" >> "$GITHUB_OUTPUT"
+            tag_commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+            echo "tag_commit=$tag_commit" >> "$GITHUB_OUTPUT"
           fi
 
   release:
@@ -90,10 +108,11 @@ jobs:
       - name: Check the tag, the commit and every built file agree
         env:
           TAG_COMMIT: ${{ needs.check-release-tag.outputs.tag_commit }}
+          ALLOW_COMMIT_MISMATCH: ${{ needs.check-release-tag.outputs.allow_commit_mismatch }}
         run: |
           if [ "$RELEASE_COMMIT" != "$TAG_COMMIT" ]; then
-            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-              echo "::warning::Building $RELEASE_COMMIT, but the tag points to $TAG_COMMIT"
+            if [ "$ALLOW_COMMIT_MISMATCH" = "true" ]; then
+              echo "::warning::Building $RELEASE_COMMIT, but the tag points to $TAG_COMMIT (explicitly allowed)"
             else
               echo "::error::Building $RELEASE_COMMIT, but the tag points to $TAG_COMMIT"
               exit 1
@@ -126,20 +145,79 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.check-release-tag.outputs.tag }}
-        run: >-
-          gh release upload "$TAG" --clobber --repo "$GITHUB_REPOSITORY"
-          dist/sigstore_shell_ext.dll dist/sigstore-shell-cli.exe dist/sigstore-shell-Setup-*.exe dist/sigstore-shell-cli
-          dist/sigstore-shell-ext-*-windows-x64.zip dist/SHA256SUMS dist/*.cosign.bundle
+        run: |
+          shopt -s nullglob
+          patterns=(
+            dist/sigstore_shell_ext.dll dist/sigstore-shell-cli.exe 'dist/sigstore-shell-Setup-*.exe' dist/sigstore-shell-cli
+            'dist/sigstore-shell-ext-*-windows-x64.zip' dist/SHA256SUMS 'dist/*.cosign.bundle'
+          )
+          candidates=()
+          for pattern in "${patterns[@]}"; do
+            matches=()
+            # shellcheck disable=SC2086
+            for candidate in $pattern; do
+              [ -f "$candidate" ] && matches+=("$candidate")
+            done
+            if [ "${#matches[@]}" -eq 0 ]; then
+              echo "::error::No built file matches $pattern"
+              exit 1
+            fi
+            candidates+=("${matches[@]}")
+          done
+          # A failed listing must stop the run: treating it as "no assets yet" would hide a replacement.
+          # shellcheck disable=SC2016
+          existing=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.digest)"')
+          to_upload=()
+          for f in "${candidates[@]}"; do
+            name=$(basename "$f")
+            local_sha=$(sha256sum "$f" | cut -d' ' -f1)
+            existing_line=$(printf '%s\n' "$existing" | awk -v n="$name" '$1 == n { print; exit }')
+            if [ -z "$existing_line" ]; then
+              to_upload+=("$f")
+              continue
+            fi
+            existing_digest=$(printf '%s' "$existing_line" | cut -d' ' -f2)
+            if [ -n "$existing_digest" ] && [ "$existing_digest" != "null" ]; then
+              remote_sha=${existing_digest#sha256:}
+            else
+              tmp_dir=$(mktemp -d)
+              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$tmp_dir"
+              remote_sha=$(sha256sum "$tmp_dir/$name" | cut -d' ' -f1)
+              rm -rf "$tmp_dir"
+            fi
+            if [ "$remote_sha" != "$local_sha" ]; then
+              echo "::error::Asset $name already exists on release $TAG with different sha256 ($remote_sha vs $local_sha); a published asset is never replaced"
+              exit 1
+            fi
+            echo "Asset $name already exists on release $TAG with the same sha256; skipping"
+          done
+          if [ "${#to_upload[@]}" -gt 0 ]; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "${to_upload[@]}"
+          else
+            echo "All assets already uploaded with matching digests"
+          fi
 
       # Appended once; the marker line in the file keeps a backfill from adding it twice.
       - name: State the platform and architecture of each file in the release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.check-release-tag.outputs.tag }}
+          TAG_COMMIT: ${{ needs.check-release-tag.outputs.tag_commit }}
         run: |
           body=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
-          if printf '%s' "$body" | grep -qF '<!-- release-files -->'; then
+          notes="$body"
+          changed=false
+          if [ "$RELEASE_COMMIT" != "$TAG_COMMIT" ] && ! printf '%s' "$body" | grep -qF "<!-- rebuilt-from $RELEASE_COMMIT -->"; then
+            notes=$(printf '%s\n\n> [!WARNING]\n> Rebuilt from commit %s, which differs from tagged commit %s.\n<!-- rebuilt-from %s -->' "$notes" "$RELEASE_COMMIT" "$TAG_COMMIT" "$RELEASE_COMMIT")
+            changed=true
+          fi
+          if ! printf '%s' "$body" | grep -qF '<!-- release-files -->'; then
+            files_table=$(cat docs/release-files.md)
+            notes=$(printf '%s\n\n%s' "$notes" "$files_table")
+            changed=true
+          fi
+          if [ "$changed" = false ]; then
             exit 0
           fi
-          { printf '%s\n\n' "$body"; cat docs/release-files.md; } > "$RUNNER_TEMP/notes.md"
+          printf '%s\n' "$notes" > "$RUNNER_TEMP/notes.md"
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"

@@ -41,6 +41,14 @@ on:
         description: Run checkver -Update and open or refresh a PR with the result (the caller must grant contents and pull-requests write)
         type: boolean
         default: false
+      verify-repo:
+        description: GitHub repository (owner/repo) whose provenance attestations verify the release assets (default - the caller's repository)
+        type: string
+        default: ''
+      verify-workflow:
+        description: Workflow file of verify-repo that signs the release assets, which the attestation must come from
+        type: string
+        default: .github/workflows/release.yml
     outputs:
       updated:
         description: "'true' when the autoupdate job pushed a branch and opened or refreshed its PR"
@@ -182,6 +190,52 @@ jobs:
         run: |
           $env:SCOOP_HOME = Convert-Path 'scoop_core'
           & "$env:SCOOP_HOME\bin\checkver.ps1" -App $env:APP -Dir (Convert-Path $env:BUCKET_DIR) -Update -SkipUpdated
+      - name: Verify updated manifests against signed release provenance
+        shell: bash
+        env:
+          VERIFY_REPO: ${{ inputs.verify-repo || github.repository }}
+          VERIFY_WORKFLOW: ${{ inputs.verify-workflow }}
+        run: |
+          set -euo pipefail
+          changed=$(git status --porcelain --untracked-files=no -- "$BUCKET_DIR" | cut -c4-)
+          if [ -z "$changed" ]; then
+            echo "Nothing to update"
+            exit 0
+          fi
+          for manifest in $changed; do
+            if ! jq -e '(.architecture | keys) == ["64bit"]' "$manifest" > /dev/null; then
+              echo "::error::$manifest has architectures other than 64bit; this check verifies only 64bit"
+              exit 1
+            fi
+            version=$(jq -er .version "$manifest")
+            url=$(jq -er '.architecture["64bit"].url' "$manifest")
+            want=$(jq -er '.architecture["64bit"].hash' "$manifest")
+            tag="v$version"
+            file=$(basename "$url")
+            if ! [[ "$file" =~ ^[A-Za-z0-9._-]+$ ]] || [ "$url" != "https://github.com/$VERIFY_REPO/releases/download/$tag/$file" ]; then
+              echo "::error::$manifest url $url is not an asset of release $tag of $VERIFY_REPO"
+              exit 1
+            fi
+            tmpdir=$(mktemp -d)
+            gh release download "$tag" --repo "$VERIFY_REPO" --pattern SHA256SUMS --pattern "$file" --dir "$tmpdir"
+            gh attestation verify "$tmpdir/SHA256SUMS" --repo "$VERIFY_REPO" --signer-workflow "$VERIFY_REPO/$VERIFY_WORKFLOW"
+            listed=$(awk -v f="$file" '$2 == f || $2 == "*" f { print tolower($1) }' "$tmpdir/SHA256SUMS")
+            if [ "$(printf '%s\n' "$listed" | grep -c .)" != "1" ]; then
+              echo "::error::Verified SHA256SUMS of $tag must list $file exactly once"
+              exit 1
+            fi
+            actual=$(sha256sum "$tmpdir/$file" | cut -d' ' -f1)
+            if [ "$listed" != "$actual" ]; then
+              echo "::error::$file of release $tag has sha256 $actual, but the verified SHA256SUMS lists $listed"
+              exit 1
+            fi
+            if [ "$(printf '%s' "$want" | tr '[:upper:]' '[:lower:]')" != "$listed" ]; then
+              echo "::error::$manifest hash $want differs from the verified $listed for $file"
+              exit 1
+            fi
+            echo "Verified $file of release $tag against the attested SHA256SUMS"
+            rm -rf "$tmpdir"
+          done
       - name: Open or refresh the update PR
         id: pr
         run: |
