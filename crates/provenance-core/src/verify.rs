@@ -769,9 +769,26 @@ mod tests {
             }
         }
         assert!(planted > 0, "no cached trusted_root found to tamper with");
-        let (_, offline) = load_trusted_root_offline().await.unwrap();
-        assert_eq!(offline, TrustRootSource::Embedded);
+        let offline = load_trusted_root_offline().await;
+        assert!(
+            offline.is_err(),
+            "tampered TUF cache must fail closed, not fall back to embedded root: {offline:?}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_tuf_load_with_no_cache_fails_closed_instead_of_falling_back_to_embedded() {
+        let dir = std::env::temp_dir().join(format!("pc-tuf-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::set_var("XDG_CACHE_HOME", &dir);
+        let result = load_trusted_root_offline().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            result.is_err(),
+            "TUF load with no cache must error, not fall back to embedded root: {result:?}"
+        );
     }
 
     #[tokio::test]
