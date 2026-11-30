@@ -471,19 +471,21 @@ pub fn verdict_text(report: &Report, claimed: Option<&str>) -> Option<String> {
     let headline = match report.status {
         // Only a certificate that names a repository says where the file was built; one from a
         // personal identity is a signature on these bytes and nothing more.
-        Status::Verified => Some(if report.unconstrained() {
-            "NOT CONSTRAINED: no repo was expected, so the signer was compared with nothing."
-                .to_string()
-        } else {
-            match (report.is_provenance, repo) {
+        Status::Verified => {
+            let base = match (report.is_provenance, repo) {
                 (true, Some(repo)) => format!(
                     "Verified: this file is unchanged since it was built, and it was built by {repo}."
                 ),
                 _ => format!(
                     "Signed by {signer}. This is a signature on this file, not build provenance."
                 ),
-            }
-        }),
+            };
+            Some(if report.unconstrained() {
+                format!("{base} No repo was expected, so the signer was compared with nothing.")
+            } else {
+                base
+            })
+        }
         Status::Mismatch => {
             let claimed = claimed.or(report.queried_repo.as_deref()).unwrap_or("?");
             Some(match repo {

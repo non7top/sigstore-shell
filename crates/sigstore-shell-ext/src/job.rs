@@ -133,56 +133,58 @@ where
 {
     let provider_names: Vec<&str> = providers.iter().map(|p| p.name()).collect();
 
-    if !refresh {
-        progress(Phase::Lookup);
-        let lookup = async {
-            let (root, source) = load_root(false).await?;
-            verify_digest_keeping_bundle(
-                sha,
-                claimed.map(str::to_string),
-                Vec::new(),
-                &Options::default(),
-                providers,
-                &root,
-                source,
-            )
-            .await
-        };
+    progress(Phase::Lookup);
+    let lookup = async {
+        let (root, source) = load_root(false).await?;
+        verify_digest_keeping_bundle(
+            sha,
+            claimed.map(str::to_string),
+            Vec::new(),
+            &Options::default(),
+            providers,
+            &root,
+            source,
+        )
+        .await
+    };
 
-        let live_res = tokio::select! {
-            r = lookup => r,
-            () = cancelled(cancel) => return Err(JobError::Cancelled),
-        };
+    let live_res = tokio::select! {
+        r = lookup => r,
+        () = cancelled(cancel) => return Err(JobError::Cancelled),
+    };
 
-        match live_res {
-            Ok((report, bundle)) => {
-                if matches!(report.status, Status::Verified | Status::Mismatch) {
-                    if let Some(cache) = cache {
-                        remember(cache, &report, bundle.as_ref(), &provider_names);
-                    }
-                    return Ok(report);
-                }
-                if report.status == Status::NoAttestation {
-                    if let Some(cache) = cache {
-                        let _ = cache.remove(sha);
-                    }
-                    return Ok(report);
-                }
-                // Status::LookupFailed or other failure. Try cache fallback.
+    match live_res {
+        Ok((report, bundle)) => {
+            if matches!(report.status, Status::Verified | Status::Mismatch) {
                 if let Some(cache) = cache {
-                    if let Some(mut cached) =
-                        from_cache(cache, sha, claimed, &provider_names, &load_root).await
-                    {
-                        cached
-                            .notes
-                            .push(provenance_core::CACHED_FALLBACK_NOTE.to_string());
-                        return Ok(cached);
-                    }
+                    remember(cache, &report, bundle.as_ref(), &provider_names);
                 }
                 return Ok(report);
             }
-            Err(e) => {
-                // Online root or connection failed. Try cache fallback.
+            if report.status == Status::NoAttestation {
+                if let Some(cache) = cache {
+                    let _ = cache.remove(sha);
+                }
+                return Ok(report);
+            }
+            if report.status == Status::LookupFailed && !refresh {
+                if let Some(cache) = cache {
+                    if let Some(mut cached) =
+                        from_cache(cache, sha, claimed, &provider_names, &load_root).await
+                    {
+                        cached.rate_limit = report.rate_limit;
+                        cached.notes.extend(report.notes);
+                        cached
+                            .notes
+                            .push(provenance_core::CACHED_FALLBACK_NOTE.to_string());
+                        return Ok(cached);
+                    }
+                }
+            }
+            Ok(report)
+        }
+        Err(e) => {
+            if !refresh {
                 if let Some(cache) = cache {
                     if let Some(mut cached) =
                         from_cache(cache, sha, claimed, &provider_names, &load_root).await
@@ -193,32 +195,9 @@ where
                         return Ok(cached);
                     }
                 }
-                return Err(JobError::Failed(e));
             }
+            Err(JobError::Failed(e))
         }
-    } else {
-        progress(Phase::Lookup);
-        let lookup = async {
-            let (root, source) = load_root(false).await?;
-            verify_digest_keeping_bundle(
-                sha,
-                claimed.map(str::to_string),
-                Vec::new(),
-                &Options::default(),
-                providers,
-                &root,
-                source,
-            )
-            .await
-        };
-        let (report, bundle) = tokio::select! {
-            r = lookup => r.map_err(JobError::Failed)?,
-            () = cancelled(cancel) => return Err(JobError::Cancelled),
-        };
-        if let Some(cache) = cache {
-            remember(cache, &report, bundle.as_ref(), &provider_names);
-        }
-        Ok(report)
     }
 }
 
@@ -513,7 +492,10 @@ mod tests {
         assert_eq!(second.attestation_id, Some(53_806_567));
         assert_eq!(second.log_index, Some(3_010_358_693));
         assert_eq!(second.provider.as_deref(), Some("github"));
-        assert_eq!(second.rate_limit, None);
+        assert_eq!(
+            second.rate_limit.as_ref().and_then(|rl| rl.remaining),
+            Some(0)
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1054,6 +1036,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn serves_tampered_bundle() -> Result<Fetched, ProviderError> {
+        let mut v: serde_json::Value = serde_json::from_str(BUNDLE).unwrap();
+        flip(&mut v, "/dsseEnvelope/signatures/0/sig");
+        Ok(Fetched {
+            bundles: vec![Bundle::from_json(&v.to_string()).unwrap()],
+            ..Fetched::default()
+        })
+    }
+
+    #[test]
+    fn live_verification_failed_is_not_replaced_by_cached_verified() {
+        let dir = tmp("tampered-live");
+        let cache = Cache::new(dir.join("cache"));
+        seed(&cache, SHA, Some("cli/cli"), now_secs());
+
+        let (tampered, _) = counting(serves_tampered_bundle);
+        let r = resolve_with(SHA, Some("cli/cli"), false, &cache, &tampered, root);
+        assert_eq!(r.status, Status::VerificationFailed);
+        assert!(!r.is_cached_fallback());
+        assert!(!r
+            .notes
+            .iter()
+            .any(|n| n == provenance_core::CACHED_FALLBACK_NOTE));
+        assert!(entry_file(&dir.join("cache"), SHA).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn live_lookup_fails_with_rate_limit_zero_serves_cached_fallback_with_fallback_note_and_headline(
     ) {
@@ -1065,6 +1074,7 @@ mod tests {
         let r = resolve_with(SHA, Some("cli/cli"), false, &cache, &providers, root);
         assert_eq!(r.status, Status::Verified);
         assert!(r.is_cached_fallback());
+        assert_eq!(r.rate_limit.as_ref().and_then(|rl| rl.remaining), Some(0));
         assert!(r
             .notes
             .iter()

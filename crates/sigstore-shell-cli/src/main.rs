@@ -95,9 +95,7 @@ fn print_text(report: &Report) {
         );
     }
     if report.unconstrained() {
-        println!(
-            "NOT CONSTRAINED: no repo was expected, so the signer was compared with nothing (exit {EXIT_UNCONSTRAINED}); pass --repo owner/repo to check it"
-        );
+        println!("pass --repo owner/repo to check it");
     }
     println!("sha256:  {}", report.file_sha256);
     match &report.claimed_repo {

@@ -1411,7 +1411,10 @@ mod tests {
         });
         let v = view(&Claim::Absent, &State::Done(Box::new(r)), false);
         assert_eq!(v.outcome, Outcome::Neutral);
-        assert!(v.headline.contains("no repo was expected"));
+        assert!(v
+            .headline
+            .contains("No repo was expected, so the signer was compared with nothing."));
+        assert!(v.headline.contains("Verified: this file is unchanged"));
     }
 
     #[test]

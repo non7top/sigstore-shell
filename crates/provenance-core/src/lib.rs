@@ -16,6 +16,8 @@ mod verify;
 mod web_bundle;
 mod zone;
 
+use jiff as _;
+
 pub use bundle_file::BundleFile;
 pub use claim::{
     bundle_link_file, read_bundle_url, read_bundle_url_file, read_claim, read_claim_file,
