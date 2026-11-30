@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.4.2](https://github.com/non7top/sigstore-shell/compare/v0.4.1...v0.4.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* **cli:** exit 17 on signature-only results and test claim conflict in core ([a8f66b1](https://github.com/non7top/sigstore-shell/commit/a8f66b17230e96732ab15ede9321059db9a8624a))
+* **ext:** allow clippy too_many_arguments on Cache::put ([0343211](https://github.com/non7top/sigstore-shell/commit/0343211b6a7ea49b674b40a18db84bc94e63590e))
+* **ext:** live lookup before cache fallback, unique temp file and unconstrained tab ([b18a1eb](https://github.com/non7top/sigstore-shell/commit/b18a1eb823b0a817b17dbe86f01297062007d749))
+* **ext:** live lookup before cache, unique temp file in cache put, and neutral unconstrained tab ([2bad29d](https://github.com/non7top/sigstore-shell/commit/2bad29d4ccd70b57f5427acac08b19d4e35e51d2))
+* **ext:** restore jiff dependency in core and remove unused import ([35716aa](https://github.com/non7top/sigstore-shell/commit/35716aaf22215e125d6106d4dde95208b0c06153))
+* **ext:** restrict cache fallback to lookup failures, carry rate limit and refine unconstrained text ([5ad1ea8](https://github.com/non7top/sigstore-shell/commit/5ad1ea828fcb04caac64b03d1e0eea001714f6b7))
+* **release:** close the gaps a review found in the release checks ([81a995d](https://github.com/non7top/sigstore-shell/commit/81a995d8b8c4f73b5f6d2b0f14ebdf35c665c0ca))
+* **release:** verify releases structurally and fail closed on tag, upload and Scoop hash checks ([b322ee5](https://github.com/non7top/sigstore-shell/commit/b322ee53dd1234f48b85ab8475881f1e426fa749))
+* **release:** verify releases structurally and fail closed on tag, upload and Scoop hash checks ([98e0e30](https://github.com/non7top/sigstore-shell/commit/98e0e30aff664a8ce3bb28009f63bd87dad8a50b))
+* **verify:** add From&lt;bool&gt; for RootPolicy, clarify embedded note and update docs ([b48b694](https://github.com/non7top/sigstore-shell/commit/b48b694601dc1d3d72ee5e4126176af8345474aa))
+* **verify:** correct outcomes for sign-blob, sidecar mismatch, partial downloads and claim override ([9a58842](https://github.com/non7top/sigstore-shell/commit/9a58842e627b82cebde1853cb99ac0f86e07d8f2))
+* **verify:** correct outcomes for sign-blob, sidecar mismatch, partial downloads and claim override ([6622d19](https://github.com/non7top/sigstore-shell/commit/6622d1960410ec01d346305d8086ecbaafa5b3d3))
+* **verify:** fail closed on TUF errors and make embedded root opt-in ([25198ba](https://github.com/non7top/sigstore-shell/commit/25198ba941649a59d1f9dde4f8350cce14074041))
+* **verify:** fail closed on TUF errors instead of falling back to embedded root ([9fd39d7](https://github.com/non7top/sigstore-shell/commit/9fd39d7dfab2051d453ebbd12f53e34fe0a7d72d))
+* **verify:** make message signatures neutral in model and move claim conflict to core ([c708d2c](https://github.com/non7top/sigstore-shell/commit/c708d2cbf338795941a28a17ee5786433488cd13))
+
 ## [0.4.1](https://github.com/non7top/sigstore-shell/compare/v0.4.0...v0.4.1) (2026-11-26)
 
 
