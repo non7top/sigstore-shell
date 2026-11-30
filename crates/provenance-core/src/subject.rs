@@ -1,9 +1,11 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::claim::{read_claim_file, Claim};
+use crate::claim::{bundle_link, read_claim, Claim};
 
 /// An opened subject file: its path, SHA-256 digest, embedded claim, and bundle link.
+///
+/// Hashed via streamed file read, with claim and bundle link read from a single mapping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subject {
     path: PathBuf,
@@ -29,8 +31,23 @@ impl Subject {
             Some(d) => d,
             None => return Ok(None),
         };
-        let claim = Claim::from_read(read_claim_file(&path));
-        let bundle_link = crate::bundle_link_file(&path);
+
+        let (claim, bundle_link) = if std::fs::metadata(&path)
+            .map(|m| m.len() == 0)
+            .unwrap_or(false)
+        {
+            (Claim::Absent, None)
+        } else if let Ok(map) = pelite::FileMap::open(&path) {
+            let bytes = map.as_ref();
+            let claim = Claim::from_read(read_claim(bytes));
+            let file_name = path.file_name().and_then(|n| n.to_str());
+            let link = bundle_link(bytes, file_name);
+            (claim, link)
+        } else {
+            let claim = Claim::from_read(crate::read_claim_file(&path));
+            let link = crate::bundle_link_file(&path);
+            (claim, link)
+        };
 
         Ok(Some(Self {
             path,

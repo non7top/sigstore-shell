@@ -4,6 +4,8 @@
 //! embedded in the file is only a claim to compare against.
 
 mod bundle_file;
+pub mod cache;
+pub mod check;
 mod claim;
 mod claim_format;
 mod elf;
@@ -19,9 +21,14 @@ mod web_bundle;
 mod zone;
 
 pub use bundle_file::BundleFile;
+pub use cache::Cache;
+pub use check::{
+    check, check_with, format_epoch, now_secs, plan_providers, remember, CheckError, CheckRequest,
+    CheckResult, Hooks, Phase, CACHED_NOTE,
+};
 pub use claim::{
-    bundle_link_file, read_bundle_url, read_bundle_url_file, read_claim, read_claim_file, Claim,
-    ClaimError,
+    bundle_link, bundle_link_file, read_bundle_url, read_bundle_url_file, read_claim,
+    read_claim_file, Claim, ClaimError,
 };
 pub use claim_format::{ELF_NOTE_NAME, ELF_NOTE_TYPE, ELF_SECTION, PE_KEY};
 #[cfg(feature = "test-fixtures")]
