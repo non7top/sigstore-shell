@@ -703,7 +703,11 @@ mod tests {
     fn a_message_signature_with_repo_is_neutral_not_good() {
         let mut r = verified();
         r.is_provenance = false;
-        let v = view(&Claim::Repo("cli/cli".into()), &State::Done(Box::new(r)), false);
+        let v = view(
+            &Claim::Repo("cli/cli".into()),
+            &State::Done(Box::new(r)),
+            false,
+        );
         assert_eq!(v.outcome, Outcome::Neutral);
         assert!(!v.headline.contains("built by"));
     }

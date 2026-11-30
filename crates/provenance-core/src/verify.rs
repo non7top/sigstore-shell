@@ -332,8 +332,10 @@ pub async fn verify_digest_keeping_bundle(
                     ));
                 }
                 let chosen = {
-                    let repos: Vec<Option<&str>> =
-                        verified.iter().map(|(_, id, _)| id.repo.as_deref()).collect();
+                    let repos: Vec<Option<&str>> = verified
+                        .iter()
+                        .map(|(_, id, _)| id.repo.as_deref())
+                        .collect();
                     pick_match(&repos, expected)
                 };
                 if let Some(k) = chosen {
@@ -906,10 +908,8 @@ mod tests {
 
     #[tokio::test]
     async fn message_signature_bundle_with_repo_says_signed_by_not_built_by() {
-        let bundle = Bundle::from_json(include_str!(
-            "../tests/fixtures/SHA256SUMS.cosign.bundle"
-        ))
-        .unwrap();
+        let bundle =
+            Bundle::from_json(include_str!("../tests/fixtures/SHA256SUMS.cosign.bundle")).unwrap();
         let digest = "d514b7ce1e3d3d82647a0c312c114a544edd52b2afd134eb3b93c77b5c5c7a33";
         let provider = crate::StoredBundle::new("github", bundle, None);
         let root = load_embedded_root().unwrap().0;
