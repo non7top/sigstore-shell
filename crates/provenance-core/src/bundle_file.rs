@@ -183,7 +183,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sidecar_for_other_bytes_is_noted_and_ignored_but_a_chosen_bundle_still_fails() {
+    async fn a_sidecar_for_other_bytes_fails_verification_and_a_chosen_bundle_still_fails() {
         let dir = scratch("stale");
         let file = dir.join("app.exe");
         std::fs::write(&file, b"x").unwrap();

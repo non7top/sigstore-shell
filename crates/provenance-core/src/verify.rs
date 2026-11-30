@@ -96,6 +96,10 @@ impl Report {
     pub fn claim_overridden(&self) -> bool {
         self.status == Status::Verified && self.claim_conflict
     }
+
+    pub fn signature_only(&self) -> bool {
+        self.status == Status::Verified && !self.is_provenance
+    }
 }
 
 /// Index 0 is what an omitted index parses as, and is Rekor's first entry, never ours.
@@ -988,5 +992,64 @@ mod tests {
     async fn provider_error_is_lookup_failed_not_no_attestation() {
         let r = run(Mock::Fail, DIGEST, Some("cli/cli")).await;
         assert_eq!(r.status, Status::LookupFailed);
+    }
+
+    #[tokio::test]
+    async fn claim_conflict_is_computed_when_repo_differs_from_claim() {
+        let (root, src) = (
+            TrustedRoot::from_json(SIGSTORE_PRODUCTION_TRUSTED_ROOT).unwrap(),
+            TrustRootSource::Embedded,
+        );
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(Mock::Empty)];
+
+        let rep_conflict = verify_digest(
+            DIGEST,
+            Some("victim/repo".into()),
+            vec![],
+            &Options {
+                repo: Some("attacker/repo".into()),
+            },
+            &providers,
+            &root,
+            src,
+        )
+        .await
+        .unwrap();
+        assert!(rep_conflict.claim_conflict);
+        assert!(!rep_conflict.claim_overridden());
+
+        let rep_same_case = verify_digest(
+            DIGEST,
+            Some("victim/repo".into()),
+            vec![],
+            &Options {
+                repo: Some("VICTIM/REPO".into()),
+            },
+            &providers,
+            &root,
+            src,
+        )
+        .await
+        .unwrap();
+        assert!(!rep_same_case.claim_conflict);
+
+        let rep_no_claim = verify_digest(
+            DIGEST,
+            None,
+            vec![],
+            &Options {
+                repo: Some("attacker/repo".into()),
+            },
+            &providers,
+            &root,
+            src,
+        )
+        .await
+        .unwrap();
+        assert!(!rep_no_claim.claim_conflict);
+
+        let mut verified_rep = rep_conflict;
+        verified_rep.status = Status::Verified;
+        assert!(verified_rep.claim_overridden());
     }
 }

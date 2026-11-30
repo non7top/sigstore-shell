@@ -42,6 +42,8 @@ enum Cli {
 const EXIT_UNCONSTRAINED: u8 = 15;
 /// Exit code for "verified, but the file embedded a different repo claim than the verified attestation".
 const EXIT_CLAIM_OVERRIDDEN: u8 = 16;
+/// Exit code for "verified, but the signature is a plain message signature, not build provenance".
+const EXIT_SIGNATURE_ONLY: u8 = 17;
 
 fn unconstrained(report: &Report) -> bool {
     report.status == Status::Verified && report.queried_repo.is_none()
@@ -50,6 +52,9 @@ fn unconstrained(report: &Report) -> bool {
 fn exit_code(report: &Report) -> u8 {
     if report.claim_overridden() {
         return EXIT_CLAIM_OVERRIDDEN;
+    }
+    if report.signature_only() {
+        return EXIT_SIGNATURE_ONLY;
     }
     if unconstrained(report) {
         return EXIT_UNCONSTRAINED;
@@ -83,6 +88,11 @@ fn print_text(report: &Report) {
     if report.claim_overridden() {
         println!(
             "CLAIM OVERRIDDEN: this file claims a different repo than the verified attestation (exit {EXIT_CLAIM_OVERRIDDEN})"
+        );
+    }
+    if report.signature_only() {
+        println!(
+            "NOT BUILD PROVENANCE: this is a signature on this file, not build provenance (exit {EXIT_SIGNATURE_ONLY})"
         );
     }
     if unconstrained(report) {
@@ -259,6 +269,13 @@ mod tests {
             exit_code(&report(Status::Verified, None)),
             EXIT_UNCONSTRAINED
         );
+    }
+
+    #[test]
+    fn verified_signature_only_does_not_exit_0() {
+        let mut rep = report(Status::Verified, Some("o/r"));
+        rep.is_provenance = false;
+        assert_eq!(exit_code(&rep), EXIT_SIGNATURE_ONLY);
     }
 
     #[test]
