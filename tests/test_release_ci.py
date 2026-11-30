@@ -15,7 +15,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def create_test_pe(strings, fixed_version="1.0.0.0", extra_data_section=None):
+def create_test_pe(strings, fixed_version="1.0.0.0", extra_data_section=None, extra_tables=()):
     """Builds a minimal valid PE32+ with an RT_VERSION resource directory."""
     def pad4(b):
         while len(b) % 4 != 0:
@@ -48,8 +48,14 @@ def create_test_pe(strings, fixed_version="1.0.0.0", extra_data_section=None):
         val_bytes = utf16z(v)
         string_blocks.append(block(k, val_bytes, len(val_bytes) // 2, 1, []))
 
-    table = block("040904b0", b"", 0, 1, string_blocks)
-    sfi = block("StringFileInfo", b"", 0, 1, [table])
+    tables = [block("040904b0", b"", 0, 1, string_blocks)]
+    for table_name, table_strings in extra_tables:
+        extra_blocks = []
+        for k, v in table_strings:
+            val_bytes = utf16z(v)
+            extra_blocks.append(block(k, val_bytes, len(val_bytes) // 2, 1, []))
+        tables.append(block(table_name, b"", 0, 1, extra_blocks))
+    sfi = block("StringFileInfo", b"", 0, 1, tables)
     trans = block("Translation", b"\x09\x04\xb0\x04", 4, 0, [])
     vfi = block("VarFileInfo", b"", 0, 1, [trans])
     vinfo = block("VS_VERSION_INFO", fixed, 52, 0, [sfi, vfi])
@@ -289,9 +295,84 @@ exit 0
             (dist / "sigstore-shell-cli.exe").write_bytes(bad_repo_pe)
             res = subprocess.run(cmd, capture_output=True, text=True)
             self.assertNotEqual(res.returncode, 0)
-            combined = res.stdout + res.stderr
-            self.assertIn("sigstore-shell-cli.exe", combined)
-            self.assertIn("ProvenanceRepo", combined)
+            self.assertIn(
+                "::error::sigstore-shell-cli.exe: ProvenanceRepo mismatch: expected 'owner/repo', got 'attacker/repo'",
+                res.stdout,
+            )
+
+    def test_check_release_rejects_ambiguous_values_and_an_empty_repo(self):
+        """Issue #105: a key set twice with different values, a wrong ELF claim and an empty repo
+        argument must not pass."""
+        version, commit, repo = "1.0.0", "abc1234", "owner/repo"
+        bundle_base = f"https://github.com/{repo}/releases/download/v{version}"
+
+        def pe_for(asset_name, **kwargs):
+            return create_test_pe(
+                [
+                    ("FileVersion", version),
+                    ("ProductVersion", version),
+                    ("BuildCommit", commit),
+                    ("CompanyName", repo),
+                    ("ProvenanceRepo", repo),
+                    ("ProvenanceBundle", f"{bundle_base}/{asset_name}.cosign.bundle"),
+                ],
+                fixed_version="1.0.0.0",
+                **kwargs,
+            )
+
+        def elf(notes):
+            return create_test_elf(f"sigstore-shell-cli {version} (commit {commit})", notes)
+
+        good_notes = [("ProvenanceRepo", repo), ("ProvenanceBundle", f"{bundle_base}/sigstore-shell-cli.cosign.bundle")]
+
+        def run(files, repo_arg=repo):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                dist = Path(tmpdir)
+                for name, data in files.items():
+                    (dist / name).write_bytes(data)
+                (dist / "sigstore-shell-cli").chmod(0o755)
+                cmd = [sys.executable, "-I", "-B", str(REPO_ROOT / "scripts" / "check-release.py"), version, commit, str(dist)]
+                if repo_arg is not None:
+                    cmd.append(repo_arg)
+                return subprocess.run(cmd, capture_output=True, text=True)
+
+        def release(**overrides):
+            files = {
+                "sigstore-shell-cli": elf(good_notes),
+                "sigstore-shell-cli.exe": pe_for("sigstore-shell-cli.exe"),
+                "sigstore_shell_ext.dll": pe_for("sigstore_shell_ext.dll"),
+                f"sigstore-shell-Setup-{version}.exe": pe_for(f"sigstore-shell-Setup-{version}.exe"),
+            }
+            files.update(overrides)
+            return files
+
+        ok = run(release())
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+        res = run(release(**{"sigstore-shell-cli": elf([("ProvenanceRepo", "attacker/repo"), good_notes[1]])}))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("::error::sigstore-shell-cli: ProvenanceRepo mismatch", res.stdout)
+
+        res = run(release(**{"sigstore-shell-cli": elf([good_notes[0], ("ProvenanceRepo", "attacker/repo"), good_notes[1]])}))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("ProvenanceRepo is set more than once with different values", res.stdout)
+
+        second_language = pe_for("sigstore-shell-cli.exe", extra_tables=[("080904b0", [("ProvenanceRepo", "attacker/repo")])])
+        res = run(release(**{"sigstore-shell-cli.exe": second_language}))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("sigstore-shell-cli.exe: ProvenanceRepo is set more than once with different values", res.stdout)
+
+        same_value_twice = pe_for("sigstore-shell-cli.exe", extra_tables=[("080904b0", [("ProvenanceRepo", repo)])])
+        res = run(release(**{"sigstore-shell-cli.exe": same_value_twice}))
+        self.assertEqual(res.returncode, 0, "the same value in two languages is not ambiguous: " + res.stdout)
+
+        res = run(release(), repo_arg="")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("not owner/repo", res.stdout)
+
+        res = run(release(**{"sigstore-shell-cli.exe": release()["sigstore-shell-cli.exe"][:300]}))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("sigstore-shell-cli.exe: not a valid PE file", res.stdout)
 
     def test_release_workflow_commit_mismatch_fails(self):
         """Issue #101: The step 'Check the tag, the commit and every built file agree'
@@ -313,7 +394,8 @@ exit 0
             stub_dir = Path(tmpdir)
             # Create a stub python3 so check-release.py call doesn't fail on missing dist
             stub_python = stub_dir / "python3"
-            write_executable_script(stub_python, "#!/bin/sh\nexit 0\n")
+            args_file = stub_dir / "python-args.txt"
+            write_executable_script(stub_python, f'#!/bin/sh\necho "$@" > "{args_file}"\nexit 0\n')
 
             env_base = os.environ.copy()
             env_base["PATH"] = f"{stub_dir}:{env_base.get('PATH', '')}"
@@ -351,150 +433,162 @@ exit 0
             env4["ALLOW_COMMIT_MISMATCH"] = "false"
             res4 = subprocess.run(["bash", "-e", "-c", run_script], env=env4, capture_output=True, text=True)
             self.assertEqual(res4.returncode, 0, f"Matching commits should pass: {res4.stderr}")
+            self.assertEqual(
+                args_file.read_text().strip(),
+                "-I scripts/check-release.py 1.0.0 commit_same dist owner/repo",
+                "check-release.py gets the version, the commit, dist and the repo",
+            )
 
-    def test_release_workflow_upload_step_guards_existing_assets(self):
-        """Issue #101: The upload step in release.yml must not use --clobber,
+    def _release_step(self, job, name_prefix):
+        workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "release.yml").read_text())
+        return next(s for s in workflow["jobs"][job]["steps"] if s.get("name", "").startswith(name_prefix))
 
-        and must reject overwriting an existing asset with different sha256.
-        """
-        release_yml_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
-        with open(release_yml_path) as f:
-            workflow = yaml.safe_load(f)
-
-        release_job = workflow["jobs"]["release"]
-        upload_step = next(
-            s for s in release_job["steps"] if s.get("name") == "Upload to the release"
-        )
-        run_script = upload_step["run"]
-
-        # Ensure --clobber is gone
-        self.assertNotIn("--clobber", run_script, "Upload step must not use --clobber")
-
+    def _upload(self, *, existing=None, remote=None, view_fails=False, drop=None):
+        """Runs the upload step with a gh stub that answers from a release described by `existing`
+        ({name: digest or None}) and `remote` ({name: content}); returns (result, gh calls)."""
+        run_script = self._release_step("release", "Upload to the release")["run"]
         with tempfile.TemporaryDirectory() as tmpdir:
             test_dir = Path(tmpdir)
             dist = test_dir / "dist"
             dist.mkdir()
-            file_a = dist / "sigstore-shell-cli.exe"
-            file_a.write_text("dummy cli binary")
+            for name in (
+                "sigstore_shell_ext.dll",
+                "sigstore-shell-cli.exe",
+                "sigstore-shell-Setup-1.0.0.exe",
+                "sigstore-shell-cli",
+                "sigstore-shell-ext-1.0.0-windows-x64.zip",
+                "SHA256SUMS",
+                "sigstore-shell-cli.exe.cosign.bundle",
+            ):
+                (dist / name).write_text(f"local {name}")
+            if drop:
+                (dist / drop).unlink()
 
-            stub_bin = test_dir / "bin"
-            stub_bin.mkdir()
-            gh_stub = stub_bin / "gh"
-
-            # Create a mock gh that returns a pre-configured digest for sigstore-shell-cli.exe
-            # Mode A: existing asset with differing digest -> must fail
-            write_executable_script(
-                gh_stub,
-                """#!/bin/sh
-if [ "$1" = "release" ] && [ "$2" = "view" ]; then
-    echo 'sigstore-shell-cli.exe sha256:0000000000000000000000000000000000000000000000000000000000000000'
-    exit 0
-fi
-if [ "$1" = "release" ] && [ "$2" = "upload" ]; then
-    echo "uploaded"
-    exit 0
-fi
-exit 0
-""",
-            )
-
-            env = os.environ.copy()
-            env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
-            env["TAG"] = "v1.0.0"
-            env["GITHUB_REPOSITORY"] = "owner/repo"
-
-            # Run from test_dir
-            res_diff = subprocess.run(["bash", "-e", "-c", run_script], cwd=str(test_dir), env=env, capture_output=True, text=True)
-            self.assertNotEqual(res_diff.returncode, 0, "Upload step must fail when existing asset has different digest")
-            self.assertIn("different digest", res_diff.stdout + res_diff.stderr)
-
-            # Mode B: existing asset with matching digest -> succeeds and skips
-            matching_hash = hashlib.sha256(b"dummy cli binary").hexdigest()
-            write_executable_script(
-                gh_stub,
-                f"""#!/bin/sh
-if [ "$1" = "release" ] && [ "$2" = "view" ]; then
-    echo 'sigstore-shell-cli.exe sha256:{matching_hash}'
-    exit 0
-fi
-if [ "$1" = "release" ] && [ "$2" = "upload" ]; then
-    echo "error: should not upload existing matching asset" >&2
-    exit 1
-fi
-exit 0
-""",
-            )
-            res_match = subprocess.run(["bash", "-e", "-c", run_script], cwd=str(test_dir), env=env, capture_output=True, text=True)
-            self.assertEqual(res_match.returncode, 0, f"Matching digest should skip without error: {res_match.stderr}")
-
-    def test_release_workflow_upload_new_assets_and_unknown_digests(self):
-        """Issue #101: assets that do not exist yet are uploaded without --clobber, and an
-        existing asset without a digest is compared by downloading it."""
-        workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "release.yml").read_text())
-        step = next(s for s in workflow["jobs"]["release"]["steps"] if s.get("name") == "Upload to the release")
-        run_script = step["run"]
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            test_dir = Path(tmpdir)
-            (test_dir / "dist").mkdir()
-            (test_dir / "dist" / "sigstore-shell-cli.exe").write_text("local build")
+            release = {"assets": [{"name": n, "digest": d} for n, d in (existing or {}).items()]}
+            (test_dir / "release.json").write_text(json.dumps(release))
+            remote_dir = test_dir / "remote"
+            remote_dir.mkdir()
+            for n, content in (remote or {}).items():
+                (remote_dir / n).write_text(content)
             stub_bin = test_dir / "bin"
             stub_bin.mkdir()
             calls = test_dir / "calls.txt"
-            env = os.environ.copy()
-            env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
-            env["TAG"] = "v1.0.0"
-            env["GITHUB_REPOSITORY"] = "owner/repo"
-
-            # Nothing exists yet: the file is uploaded, without --clobber.
             write_executable_script(
                 stub_bin / "gh",
                 f"""#!/bin/sh
 echo "$@" >> "{calls}"
 if [ "$1" = "release" ] && [ "$2" = "view" ]; then
+    {"exit 1" if view_fails else ""}
+    expr=""
+    while [ $# -gt 0 ]; do
+        case "$1" in --jq) expr="$2";; esac
+        shift
+    done
+    jq -r "$expr" "{test_dir}/release.json"
+    exit 0
+fi
+if [ "$1" = "release" ] && [ "$2" = "download" ]; then
+    while [ $# -gt 0 ]; do
+        case "$1" in --pattern) pattern="$2";; --dir) dir="$2";; esac
+        shift
+    done
+    [ -d "$dir" ] || {{ echo "no such directory" >&2; exit 1; }}
+    [ ! -e "$dir/$pattern" ] || {{ echo "already exists" >&2; exit 1; }}
+    cp "{remote_dir}/$pattern" "$dir/$pattern"
     exit 0
 fi
 exit 0
 """,
             )
+            env = os.environ.copy()
+            env.update(PATH=f"{stub_bin}:{env.get('PATH', '')}", TAG="v1.0.0", GITHUB_REPOSITORY="owner/repo")
             res = subprocess.run(["bash", "-e", "-c", run_script], cwd=str(test_dir), env=env, capture_output=True, text=True)
-            self.assertEqual(res.returncode, 0, res.stderr)
-            upload_calls = [c for c in calls.read_text().splitlines() if c.startswith("release upload")]
-            self.assertEqual(len(upload_calls), 1, upload_calls)
-            self.assertIn("dist/sigstore-shell-cli.exe", upload_calls[0])
-            self.assertNotIn("--clobber", upload_calls[0])
+            lines = calls.read_text().splitlines() if calls.exists() else []
+            return res, lines
 
-            # The release lists the asset with no digest: download it and compare.
-            for remote, ok in (("local build", True), ("someone else's build", False)):
-                write_executable_script(
-                    stub_bin / "gh",
-                    f"""#!/bin/sh
-if [ "$1" = "release" ] && [ "$2" = "view" ]; then
-    echo 'sigstore-shell-cli.exe null'
-    exit 0
-fi
-if [ "$1" = "release" ] && [ "$2" = "download" ]; then
-    while [ $# -gt 0 ]; do
-        case "$1" in -O) out="$2";; esac
-        shift
-    done
-    printf '%s' "{remote}" > "$out"
-    exit 0
-fi
-if [ "$1" = "release" ] && [ "$2" = "upload" ]; then
-    echo "an existing asset must never be uploaded again" >&2
-    exit 1
-fi
-exit 0
-""",
-                )
-                res = subprocess.run(["bash", "-e", "-c", run_script], cwd=str(test_dir), env=env, capture_output=True, text=True)
-                with self.subTest(remote=remote):
-                    if ok:
-                        self.assertEqual(res.returncode, 0, res.stderr)
-                    else:
-                        self.assertNotEqual(res.returncode, 0)
-                        self.assertIn("different sha256", res.stdout + res.stderr)
+    def test_release_upload_adds_only_missing_assets(self):
+        """Issue #101: nothing is clobbered; only assets that do not exist are uploaded."""
+        res, calls = self._upload()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        uploads = [c for c in calls if c.startswith("release upload")]
+        self.assertEqual(len(uploads), 1, calls)
+        self.assertNotIn("--clobber", uploads[0])
+        for name in ("sigstore_shell_ext.dll", "SHA256SUMS", "sigstore-shell-cli.exe.cosign.bundle"):
+            self.assertIn(f"dist/{name}", uploads[0])
+
+        sha = lambda n: "sha256:" + hashlib.sha256(f"local {n}".encode()).hexdigest()
+        res, calls = self._upload(existing={"SHA256SUMS": sha("SHA256SUMS")})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        upload = next(c for c in calls if c.startswith("release upload"))
+        self.assertNotIn("dist/SHA256SUMS", upload)
+        self.assertIn("dist/sigstore-shell-cli.exe ", upload + " ")
+
+    def test_release_upload_never_replaces_a_published_asset(self):
+        sha = lambda content: "sha256:" + hashlib.sha256(content.encode()).hexdigest()
+        res, calls = self._upload(existing={"SHA256SUMS": sha("someone else's")})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("a published asset is never replaced", res.stdout)
+        self.assertFalse([c for c in calls if c.startswith("release upload")], "nothing is uploaded after a mismatch")
+
+        # No digest from the API (older assets): the asset is downloaded and compared.
+        res, _ = self._upload(existing={"SHA256SUMS": None}, remote={"SHA256SUMS": "local SHA256SUMS"})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        res, _ = self._upload(existing={"SHA256SUMS": None}, remote={"SHA256SUMS": "someone else's"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("different sha256", res.stdout)
+
+    def test_release_upload_fails_when_it_cannot_list_the_release_or_a_file_is_missing(self):
+        res, calls = self._upload(view_fails=True)
+        self.assertNotEqual(res.returncode, 0, "an unreadable release must not read as 'no assets yet'")
+        self.assertFalse([c for c in calls if c.startswith("release upload")])
+
+        res, calls = self._upload(drop="SHA256SUMS")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("No built file matches dist/SHA256SUMS", res.stdout)
+        self.assertFalse([c for c in calls if c.startswith("release upload")])
+
+    def test_release_tag_step_validates_the_tag_and_the_tagged_commit(self):
+        """Issue #101: the dispatch input is validated as a whole and an unknown tag fails."""
+        run_script = self._release_step("check-release-tag", "Find a release tag")["run"]
+
+        def run(event, input_tag="", allow="false", head_tagged=True):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                repo = Path(tmpdir)
+                env = os.environ.copy()
+                env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+                git = ["git", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t"]
+                subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True, env=env)
+                subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "one"], cwd=str(repo), check=True, env=env)
+                if head_tagged:
+                    subprocess.run(["git", "tag", "v1.0.0"], cwd=str(repo), check=True, env=env)
+                head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo), env=env, capture_output=True, text=True).stdout.strip()
+                output = repo / "out.txt"
+                env.update(EVENT_NAME=event, INPUT_TAG=input_tag, INPUT_ALLOW_COMMIT_MISMATCH=allow, GITHUB_OUTPUT=str(output))
+                res = subprocess.run(["bash", "-e", "-c", run_script], cwd=str(repo), env=env, capture_output=True, text=True)
+                return res, (output.read_text() if output.exists() else ""), head
+
+        res, out, head = run("workflow_dispatch", "v1.0.0", allow="true")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("tag=v1.0.0", out)
+        self.assertIn(f"tag_commit={head}", out)
+        self.assertIn("allow_commit_mismatch=true", out)
+
+        for bad in ("v1.0.0\nevil", "v1.0", "1.0.0", "v1.0.0 ", "$(id)"):
+            with self.subTest(tag=bad):
+                res, _, _ = run("workflow_dispatch", bad)
+                self.assertNotEqual(res.returncode, 0)
+
+        res, out, _ = run("workflow_dispatch", "v9.9.9")
+        self.assertNotEqual(res.returncode, 0, "a tag that does not exist must fail here, not later")
+
+        res, out, head = run("workflow_run")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("tag=v1.0.0", out)
+        self.assertIn("allow_commit_mismatch=false", out)
+
+        res, out, _ = run("workflow_run", head_tagged=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("tag=\n", out)
 
     def test_release_notes_state_a_rebuild_from_another_commit_once(self):
         """Issue #101: a release rebuilt from a commit other than the tag says so, once."""
@@ -556,7 +650,7 @@ exit 1
         )
         self.assertFalse(edited, "the warning for this commit is already there")
 
-    def _scoop_run(self, *, sums, exe, manifest_hash, attest_ok=True, url_tag="v2.0.0", extra_arch=False, change=True):
+    def _scoop_run(self, *, sums, exe, manifest_hash, attest_ok=True, url_tag="v2.0.0", url_path=None, extra_arch=False, change=True):
         """Runs the autoupdate verification step against a throwaway bucket and a stubbed gh."""
         workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "scoop.yml").read_text())
         steps = workflow["jobs"]["autoupdate"]["steps"]
@@ -572,7 +666,7 @@ exit 1
             manifest = test_dir / "bucket" / "test-app.json"
 
             def write_manifest(version, tag):
-                arch = {"64bit": {"url": f"https://github.com/owner/repo/releases/download/{tag}/test-app.exe", "hash": manifest_hash}}
+                arch = {"64bit": {"url": f"https://github.com/owner/repo/releases/download/{url_path or tag}/test-app.exe", "hash": manifest_hash}}
                 if extra_arch:
                     arch["32bit"] = {"url": "https://example.org/x.exe", "hash": manifest_hash}
                 manifest.write_text(json.dumps({"version": version, "architecture": arch}))
@@ -595,19 +689,30 @@ exit 1
             stub_bin = test_dir / "bin"
             stub_bin.mkdir()
             attest = "exit 0" if attest_ok else 'echo "verification failed" >&2; exit 1'
+            # The stub accepts only the exact calls the step must make: the release of the manifest's
+            # version in the verified repo, both patterns, and an attestation pinned to the signer workflow.
             write_executable_script(
                 stub_bin / "gh",
                 f"""#!/bin/sh
 if [ "$1" = "release" ] && [ "$2" = "download" ]; then
-    out=.
+    [ "$3" = "v2.0.0" ] || {{ echo "wrong tag $3" >&2; exit 1; }}
+    out=""; repo=""; patterns=""
     while [ $# -gt 0 ]; do
-        case "$1" in -D|--dir) out="$2";; esac
+        case "$1" in -D|--dir) out="$2";; --repo) repo="$2";; --pattern) patterns="$patterns $2";; esac
         shift
     done
+    [ "$repo" = "owner/repo" ] || {{ echo "wrong repo $repo" >&2; exit 1; }}
+    [ -d "$out" ] || {{ echo "no directory" >&2; exit 1; }}
+    [ "$patterns" = " SHA256SUMS test-app.exe" ] || {{ echo "wrong patterns $patterns" >&2; exit 1; }}
     cp "{fixtures}/SHA256SUMS" "{fixtures}/test-app.exe" "$out/"
     exit 0
 fi
 if [ "$1" = "attestation" ] && [ "$2" = "verify" ]; then
+    case "$*" in
+        *"--repo owner/repo"*"--signer-workflow owner/repo/.github/workflows/release.yml"*) ;;
+        *) echo "attestation not pinned to the repo and the signer workflow: $*" >&2; exit 1;;
+    esac
+    case "$3" in */SHA256SUMS) ;; *) echo "not SHA256SUMS: $3" >&2; exit 1;; esac
     {attest}
 fi
 exit 0
@@ -616,6 +721,7 @@ exit 0
             env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
             env["BUCKET_DIR"] = "bucket"
             env["VERIFY_REPO"] = "owner/repo"
+            env["VERIFY_WORKFLOW"] = ".github/workflows/release.yml"
             return subprocess.run(["bash", "-e", "-c", run_script], cwd=str(test_dir), env=env, capture_output=True, text=True)
 
     def test_scoop_autoupdate_verifies_the_hash_against_attested_sha256sums(self):
@@ -636,6 +742,9 @@ exit 0
             "the manifest hash differs from SHA256SUMS": dict(sums=f"{good}  test-app.exe\n", exe=exe, manifest_hash=other),
             "the manifest url is another release": dict(sums=f"{good}  test-app.exe\n", exe=exe, manifest_hash=good, url_tag="v9.9.9"),
             "the manifest has another architecture": dict(sums=f"{good}  test-app.exe\n", exe=exe, manifest_hash=good, extra_arch=True),
+            "the exe is listed twice": dict(sums=f"{good}  test-app.exe\n{good}  test-app.exe\n", exe=exe, manifest_hash=good),
+            "the exe is listed twice with different hashes": dict(sums=f"{good}  test-app.exe\n{other}  test-app.exe\n", exe=exe, manifest_hash=good),
+            "the url climbs out of the release": dict(sums=f"{good}  test-app.exe\n", exe=exe, manifest_hash=good, url_path="v2.0.0/../v1.0.0"),
         }
         for name, kwargs in cases.items():
             with self.subTest(name):
