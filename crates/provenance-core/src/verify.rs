@@ -50,6 +50,9 @@ pub struct Report {
     /// Whether the verified attestation is SLSA build provenance (true) or a plain message signature (false).
     #[serde(default)]
     pub is_provenance: bool,
+    /// Whether the file embedded a repo claim that conflicts with the queried/verified repo.
+    #[serde(default)]
+    pub claim_conflict: bool,
     /// GitHub's page id for the attestation, from where the bundle was downloaded; a link hint, not verified.
     #[serde(default)]
     pub attestation_id: Option<u64>,
@@ -89,6 +92,12 @@ pub fn load_embedded_root() -> Result<(TrustedRoot, TrustRootSource), String> {
         .map_err(|e| format!("no usable Sigstore trust root: {e}"))
 }
 
+impl Report {
+    pub fn claim_overridden(&self) -> bool {
+        self.status == Status::Verified && self.claim_conflict
+    }
+}
+
 /// Index 0 is what an omitted index parses as, and is Rekor's first entry, never ours.
 fn log_index(bundle: &Bundle) -> Option<u64> {
     bundle
@@ -99,7 +108,7 @@ fn log_index(bundle: &Bundle) -> Option<u64> {
         .filter(|i| *i > 0)
 }
 
-pub fn same_repo(a: &str, b: &str) -> bool {
+fn same_repo(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
@@ -226,6 +235,10 @@ pub async fn verify_digest_keeping_bundle(
 ) -> Result<(Report, Option<Bundle>), String> {
     let digest = Sha256Hash::from_hex(digest_hex).map_err(|e| e.to_string())?;
     let queried_repo = options.repo.clone().or_else(|| claimed_repo.clone());
+    let claim_conflict = match (claimed_repo.as_deref(), queried_repo.as_deref()) {
+        (Some(claimed), Some(queried)) => !same_repo(claimed, queried),
+        _ => false,
+    };
 
     let mut report = Report {
         status: Status::NotChecked,
@@ -235,6 +248,7 @@ pub async fn verify_digest_keeping_bundle(
         provider: None,
         identity: None,
         is_provenance: false,
+        claim_conflict,
         attestation_id: None,
         log_index: None,
         rate_limit: None,
@@ -808,6 +822,7 @@ mod tests {
                 ..crate::Identity::default()
             }),
             is_provenance: repo.is_some(),
+            claim_conflict: false,
             attestation_id: None,
             log_index: None,
             rate_limit: None,
@@ -928,6 +943,7 @@ mod tests {
             provider: None,
             identity: None,
             is_provenance: false,
+            claim_conflict: false,
             attestation_id: None,
             log_index: None,
             rate_limit: None,

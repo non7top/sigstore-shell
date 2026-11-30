@@ -47,28 +47,8 @@ fn unconstrained(report: &Report) -> bool {
     report.status == Status::Verified && report.queried_repo.is_none()
 }
 
-fn claim_overridden(report: &Report) -> bool {
-    if report.status != Status::Verified {
-        return false;
-    }
-    let Some(claimed) = report.claimed_repo.as_deref() else {
-        return false;
-    };
-    if let Some(queried) = report.queried_repo.as_deref() {
-        if !provenance_core::same_repo(claimed, queried) {
-            return true;
-        }
-    }
-    if let Some(actual) = report.identity.as_ref().and_then(|i| i.repo.as_deref()) {
-        if !provenance_core::same_repo(claimed, actual) {
-            return true;
-        }
-    }
-    false
-}
-
 fn exit_code(report: &Report) -> u8 {
-    if claim_overridden(report) {
+    if report.claim_overridden() {
         return EXIT_CLAIM_OVERRIDDEN;
     }
     if unconstrained(report) {
@@ -100,7 +80,7 @@ fn print_text(report: &Report) {
         }
     };
     println!("{headline}");
-    if claim_overridden(report) {
+    if report.claim_overridden() {
         println!(
             "CLAIM OVERRIDDEN: this file claims a different repo than the verified attestation (exit {EXIT_CLAIM_OVERRIDDEN})"
         );
@@ -249,6 +229,7 @@ mod tests {
             provider: None,
             identity: None,
             is_provenance: true,
+            claim_conflict: false,
             attestation_id: None,
             log_index: None,
             rate_limit: None,
@@ -267,6 +248,7 @@ mod tests {
     fn verified_with_overridden_repo_does_not_exit_0() {
         let mut rep = report(Status::Verified, Some("attacker/repo"));
         rep.claimed_repo = Some("victim/repo".to_string());
+        rep.claim_conflict = true;
         // A verified result for an overridden repo must NOT exit 0 (#103)
         assert_ne!(exit_code(&rep), 0);
     }

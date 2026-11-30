@@ -423,9 +423,9 @@ fn done_view(report: &Report, claim: &Claim, env: &Env) -> Done {
     let mut outcome = Outcome::Bad;
     let headline = match report.status {
         Status::Verified => {
-            // Green says "built by this repo"; a certificate without a repo only signs the file.
+            // Green says "built by this repo"; a certificate without a repo or a plain message signature only signs the file.
             let names_repo = report.identity.as_ref().is_some_and(|i| i.repo.is_some());
-            outcome = if names_repo {
+            outcome = if names_repo && report.is_provenance {
                 Outcome::Good
             } else {
                 Outcome::Neutral
@@ -650,6 +650,7 @@ mod tests {
             provider: Some("github".into()),
             identity: None,
             is_provenance: true,
+            claim_conflict: false,
             attestation_id: None,
             log_index: None,
             rate_limit: None,
@@ -696,6 +697,15 @@ mod tests {
         );
         assert!(!v.headline.contains("built"));
         assert!(v.links.is_empty());
+    }
+
+    #[test]
+    fn a_message_signature_with_repo_is_neutral_not_good() {
+        let mut r = verified();
+        r.is_provenance = false;
+        let v = view(&Claim::Repo("cli/cli".into()), &State::Done(Box::new(r)), false);
+        assert_eq!(v.outcome, Outcome::Neutral);
+        assert!(!v.headline.contains("built by"));
     }
 
     fn running(job: u64) -> State {
