@@ -425,7 +425,9 @@ fn done_view(report: &Report, claim: &Claim, env: &Env) -> Done {
         Status::Verified => {
             // Green says "built by this repo"; a certificate without a repo or a plain message signature only signs the file.
             let names_repo = report.identity.as_ref().is_some_and(|i| i.repo.is_some());
-            outcome = if names_repo && report.is_provenance {
+            outcome = if report.unconstrained() {
+                Outcome::Neutral
+            } else if names_repo && report.is_provenance {
                 Outcome::Good
             } else {
                 Outcome::Neutral
@@ -1387,6 +1389,32 @@ mod tests {
         let v = view(&Claim::Repo("owner/repo".into()), &s, false);
         assert_eq!(v.outcome, Outcome::Warn);
         assert_eq!(v.headline, format!("Could not verify: {err}"));
+    }
+
+    #[test]
+    fn unconstrained_result_produces_neutral_outcome() {
+        let mut r = report(Status::Verified);
+        r.queried_repo = None;
+        r.claimed_repo = None;
+        r.identity = Some(Identity {
+            repo: Some("owner/repo".into()),
+            owner: Some("owner".into()),
+            workflow: None,
+            commit: None,
+            git_ref: None,
+            signed_at: None,
+            san: None,
+            trigger: None,
+            runner: None,
+            run_url: None,
+            issuer: None,
+        });
+        let v = view(&Claim::Absent, &State::Done(Box::new(r)), false);
+        assert_eq!(v.outcome, Outcome::Neutral);
+        assert!(v
+            .headline
+            .contains("No repo was expected, so the signer was compared with nothing."));
+        assert!(v.headline.contains("Verified: this file is unchanged"));
     }
 
     #[test]

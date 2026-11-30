@@ -123,6 +123,9 @@ pub fn load_embedded_root() -> Result<(TrustedRoot, TrustRootSource), String> {
         .map_err(|e| format!("no usable Sigstore trust root: {e}"))
 }
 
+/// Note added to a report when a cached bundle is served because the live lookup failed.
+pub const CACHED_FALLBACK_NOTE: &str = "Cached result used because live lookup could not answer.";
+
 impl Report {
     pub fn claim_overridden(&self) -> bool {
         self.status == Status::Verified && self.claim_conflict
@@ -130,6 +133,14 @@ impl Report {
 
     pub fn signature_only(&self) -> bool {
         self.status == Status::Verified && !self.is_provenance
+    }
+
+    pub fn unconstrained(&self) -> bool {
+        self.status == Status::Verified && self.queried_repo.is_none()
+    }
+
+    pub fn is_cached_fallback(&self) -> bool {
+        self.notes.iter().any(|n| n == CACHED_FALLBACK_NOTE)
     }
 }
 
@@ -457,17 +468,24 @@ pub fn verdict_text(report: &Report, claimed: Option<&str>) -> Option<String> {
         .as_ref()
         .and_then(|i| i.san.as_deref())
         .unwrap_or("the signer shown below");
-    match report.status {
+    let headline = match report.status {
         // Only a certificate that names a repository says where the file was built; one from a
         // personal identity is a signature on these bytes and nothing more.
-        Status::Verified => Some(match (report.is_provenance, repo) {
-            (true, Some(repo)) => format!(
-                "Verified: this file is unchanged since it was built, and it was built by {repo}."
-            ),
-            _ => format!(
-                "Signed by {signer}. This is a signature on this file, not build provenance."
-            ),
-        }),
+        Status::Verified => {
+            let base = match (report.is_provenance, repo) {
+                (true, Some(repo)) => format!(
+                    "Verified: this file is unchanged since it was built, and it was built by {repo}."
+                ),
+                _ => format!(
+                    "Signed by {signer}. This is a signature on this file, not build provenance."
+                ),
+            };
+            Some(if report.unconstrained() {
+                format!("{base} No repo was expected, so the signer was compared with nothing.")
+            } else {
+                base
+            })
+        }
         Status::Mismatch => {
             let claimed = claimed.or(report.queried_repo.as_deref()).unwrap_or("?");
             Some(match repo {
@@ -502,7 +520,14 @@ pub fn verdict_text(report: &Report, claimed: Option<&str>) -> Option<String> {
             ))
         }
         _ => None,
-    }
+    };
+    headline.map(|h| {
+        if report.is_cached_fallback() {
+            format!("Cached answer (live lookup failed): {h}")
+        } else {
+            h
+        }
+    })
 }
 
 #[cfg(test)]
