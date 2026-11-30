@@ -40,12 +40,37 @@ enum Cli {
 /// Exit code for "verified, but no repo was expected": the signature is valid, yet nothing was
 /// compared with it, so a script that tests for 0 must not read it as a provenance check.
 const EXIT_UNCONSTRAINED: u8 = 15;
+/// Exit code for "verified, but the file embedded a different repo claim than the verified attestation".
+const EXIT_CLAIM_OVERRIDDEN: u8 = 16;
 
 fn unconstrained(report: &Report) -> bool {
     report.status == Status::Verified && report.queried_repo.is_none()
 }
 
+fn claim_overridden(report: &Report) -> bool {
+    if report.status != Status::Verified {
+        return false;
+    }
+    let Some(claimed) = report.claimed_repo.as_deref() else {
+        return false;
+    };
+    if let Some(queried) = report.queried_repo.as_deref() {
+        if !provenance_core::same_repo(claimed, queried) {
+            return true;
+        }
+    }
+    if let Some(actual) = report.identity.as_ref().and_then(|i| i.repo.as_deref()) {
+        if !provenance_core::same_repo(claimed, actual) {
+            return true;
+        }
+    }
+    false
+}
+
 fn exit_code(report: &Report) -> u8 {
+    if claim_overridden(report) {
+        return EXIT_CLAIM_OVERRIDDEN;
+    }
     if unconstrained(report) {
         return EXIT_UNCONSTRAINED;
     }
@@ -75,6 +100,11 @@ fn print_text(report: &Report) {
         }
     };
     println!("{headline}");
+    if claim_overridden(report) {
+        println!(
+            "CLAIM OVERRIDDEN: this file claims a different repo than the verified attestation (exit {EXIT_CLAIM_OVERRIDDEN})"
+        );
+    }
     if unconstrained(report) {
         println!(
             "NOT CONSTRAINED: no repo was expected, so the signer was compared with nothing (exit {EXIT_UNCONSTRAINED}); pass --repo owner/repo to check it"
@@ -218,6 +248,7 @@ mod tests {
             queried_repo: queried_repo.map(str::to_string),
             provider: None,
             identity: None,
+            is_provenance: true,
             attestation_id: None,
             log_index: None,
             rate_limit: None,

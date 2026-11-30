@@ -33,8 +33,9 @@ pub use rekor::RekorProvider;
 pub use sigstore_verify::trust_root::TrustedRoot;
 pub use sigstore_verify::types::Bundle;
 pub use verify::{
-    load_embedded_root, load_trusted_root, load_trusted_root_offline, verdict_text, verify_digest,
-    verify_digest_keeping_bundle, verify_file, Options, Report, Status, TrustRootSource,
+    load_embedded_root, load_trusted_root, load_trusted_root_offline, same_repo, verdict_text,
+    verify_digest, verify_digest_keeping_bundle, verify_file, Options, Report, Status,
+    TrustRootSource,
 };
 pub use web_bundle::{guess_release_bundle_url, WebBundle};
 pub use zone::{referrer_from_zone_identifier, MAX_ZONE_BYTES};

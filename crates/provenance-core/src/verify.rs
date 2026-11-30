@@ -47,6 +47,9 @@ pub struct Report {
     pub provider: Option<String>,
     /// Present for `verified` and `mismatch`, from the certificate only.
     pub identity: Option<Identity>,
+    /// Whether the verified attestation is SLSA build provenance (true) or a plain message signature (false).
+    #[serde(default)]
+    pub is_provenance: bool,
     /// GitHub's page id for the attestation, from where the bundle was downloaded; a link hint, not verified.
     #[serde(default)]
     pub attestation_id: Option<u64>,
@@ -96,7 +99,7 @@ fn log_index(bundle: &Bundle) -> Option<u64> {
         .filter(|i| *i > 0)
 }
 
-fn same_repo(a: &str, b: &str) -> bool {
+pub fn same_repo(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
@@ -113,14 +116,14 @@ enum BundleProblem {
     NotProvenance(String),
 }
 
-fn check_predicate_type(bundle: &Bundle) -> Result<(), String> {
+fn check_predicate_type(bundle: &Bundle) -> Result<bool, String> {
     let SignatureContent::DsseEnvelope(envelope) = &bundle.content else {
-        return Ok(());
+        return Ok(false);
     };
     let statement: serde_json::Value = serde_json::from_slice(envelope.payload.as_bytes())
         .map_err(|e| format!("the attested statement is not JSON: {e}"))?;
     match statement.get("predicateType").and_then(|t| t.as_str()) {
-        Some(t) if BUILD_PROVENANCE_TYPES.contains(&t) => Ok(()),
+        Some(t) if BUILD_PROVENANCE_TYPES.contains(&t) => Ok(true),
         Some(t) => Err(format!("it attests {t}, not build provenance")),
         None => Err("it names no predicate type, so it is not build provenance".into()),
     }
@@ -130,7 +133,7 @@ fn verify_bundle(
     verifier: &Verifier,
     digest: Sha256Hash,
     bundle: &Bundle,
-) -> Result<Identity, BundleProblem> {
+) -> Result<(Identity, bool), BundleProblem> {
     let result = verifier
         .verify(digest, bundle, &VerificationPolicy::any_identity())
         .map_err(|e| BundleProblem::Invalid(e.to_string()))?;
@@ -140,7 +143,7 @@ fn verify_bundle(
         .ok_or_else(|| {
             BundleProblem::Invalid("bundle carries no verified signing certificate".into())
         })?;
-    check_predicate_type(bundle).map_err(BundleProblem::NotProvenance)?;
+    let is_prov = check_predicate_type(bundle).map_err(BundleProblem::NotProvenance)?;
     let signed_at = result
         .verified_timestamps()
         .iter()
@@ -148,7 +151,7 @@ fn verify_bundle(
         .copied()
         .or(result.integrated_time())
         .map(|t| t.to_string());
-    Ok(Identity::from_certificate(cert, signed_at))
+    Ok((Identity::from_certificate(cert, signed_at), is_prov))
 }
 
 pub async fn verify_file(
@@ -231,6 +234,7 @@ pub async fn verify_digest_keeping_bundle(
         queried_repo: queried_repo.clone(),
         provider: None,
         identity: None,
+        is_provenance: false,
         attestation_id: None,
         log_index: None,
         rate_limit: None,
@@ -295,14 +299,10 @@ pub async fn verify_digest_keeping_bundle(
                 let mut verified = Vec::new();
                 for (i, bundle) in fetched.bundles.iter().enumerate() {
                     match verify_bundle(&verifier, digest, bundle) {
-                        Ok(identity) => verified.push((i, identity)),
+                        Ok((identity, is_prov)) => verified.push((i, identity, is_prov)),
                         Err(BundleProblem::NotProvenance(e)) => not_provenance.push(e),
                         Err(BundleProblem::Invalid(e)) => {
-                            // A bundle nobody asked for (found beside the file) that is not for these
-                            // bytes is noted below, not reported as a failed attestation.
-                            if !provider.lenient() {
-                                invalid = true;
-                            }
+                            invalid = true;
                             rejected.push(e);
                         }
                     }
@@ -315,11 +315,11 @@ pub async fn verify_digest_keeping_bundle(
                 }
                 let chosen = {
                     let repos: Vec<Option<&str>> =
-                        verified.iter().map(|(_, id)| id.repo.as_deref()).collect();
+                        verified.iter().map(|(_, id, _)| id.repo.as_deref()).collect();
                     pick_match(&repos, expected)
                 };
                 if let Some(k) = chosen {
-                    let (i, identity) = verified.swap_remove(k);
+                    let (i, identity, is_prov) = verified.swap_remove(k);
                     if !rejected.is_empty() {
                         report.notes.push(format!(
                             "{}: {} other attestation(s) did not verify against the public Sigstore root: {}",
@@ -328,6 +328,10 @@ pub async fn verify_digest_keeping_bundle(
                             rejected[0]
                         ));
                     }
+                    if is_mismatch(identity.repo.as_deref(), expected) && failed {
+                        report.status = Status::LookupFailed;
+                        return Ok((report, None));
+                    }
                     report.provider = Some(provider.name().to_string());
                     report.status = if is_mismatch(identity.repo.as_deref(), expected) {
                         Status::Mismatch
@@ -335,6 +339,7 @@ pub async fn verify_digest_keeping_bundle(
                         Status::Verified
                     };
                     report.identity = Some(identity);
+                    report.is_provenance = is_prov;
                     report.attestation_id = fetched.attestation_id(i);
                     report.log_index = log_index(&fetched.bundles[i]);
                     return Ok((report, Some(fetched.bundles[i].clone())));
@@ -342,14 +347,14 @@ pub async fn verify_digest_keeping_bundle(
                 for e in rejected {
                     report.notes.push(if provider.lenient() {
                         format!(
-                            "{}: ignored a bundle beside the file that is not for it: {e}",
+                            "{}: a bundle beside this file is for other bytes: {e}",
                             provider.name()
                         )
                     } else {
                         format!("{}: attestation did not verify: {e}", provider.name())
                     });
                 }
-                if provider.lenient() || !not_provenance.is_empty() {
+                if !not_provenance.is_empty() {
                     answered_empty = true;
                     report.searched.push(provider.name().to_string());
                 }
@@ -404,11 +409,11 @@ pub fn verdict_text(report: &Report, claimed: Option<&str>) -> Option<String> {
     match report.status {
         // Only a certificate that names a repository says where the file was built; one from a
         // personal identity is a signature on these bytes and nothing more.
-        Status::Verified => Some(match repo {
-            Some(repo) => format!(
+        Status::Verified => Some(match (report.is_provenance, repo) {
+            (true, Some(repo)) => format!(
                 "Verified: this file is unchanged since it was built, and it was built by {repo}."
             ),
-            None => format!(
+            _ => format!(
                 "Signed by {signer}. This is a signature on this file, not build provenance."
             ),
         }),
@@ -802,6 +807,7 @@ mod tests {
                 san: san.map(str::to_string),
                 ..crate::Identity::default()
             }),
+            is_provenance: repo.is_some(),
             attestation_id: None,
             log_index: None,
             rate_limit: None,
@@ -921,6 +927,7 @@ mod tests {
             queried_repo: None,
             provider: None,
             identity: None,
+            is_provenance: false,
             attestation_id: None,
             log_index: None,
             rate_limit: None,
