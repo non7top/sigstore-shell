@@ -70,19 +70,40 @@ pub struct Report {
 /// Shown with every result checked against the root compiled into this build.
 pub const EMBEDDED_ROOT_NOTE: &str = "Checked against the Sigstore trust root built into this program, not one fetched from Sigstore's TUF repository; it may be out of date.";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RootPolicy {
+    #[default]
+    Tuf,
+    TufOrEmbedded,
+}
+
 pub async fn load_trusted_root() -> Result<(TrustedRoot, TrustRootSource), String> {
+    load_trusted_root_with_policy(RootPolicy::Tuf).await
+}
+
+pub async fn load_trusted_root_with_policy(
+    policy: RootPolicy,
+) -> Result<(TrustedRoot, TrustRootSource), String> {
     match TrustedRoot::production().await {
         Ok(root) => Ok((root, TrustRootSource::Tuf)),
-        Err(_) => load_embedded_root(),
+        Err(_) if policy == RootPolicy::TufOrEmbedded => load_embedded_root(),
+        Err(e) => Err(format!("could not establish the Sigstore trust root: {e}")),
     }
 }
 
 /// For re-checking a stored bundle with no network: the TUF cache from an earlier online run, which
-/// sigstore-tuf re-verifies from the compiled-in TUF root on every load, else the embedded root.
+/// sigstore-tuf re-verifies from the compiled-in TUF root on every load.
 pub async fn load_trusted_root_offline() -> Result<(TrustedRoot, TrustRootSource), String> {
+    load_trusted_root_offline_with_policy(RootPolicy::Tuf).await
+}
+
+pub async fn load_trusted_root_offline_with_policy(
+    policy: RootPolicy,
+) -> Result<(TrustedRoot, TrustRootSource), String> {
     match TrustedRoot::from_tuf(TufConfig::production().offline()).await {
         Ok(root) => Ok((root, TrustRootSource::Tuf)),
-        Err(_) => load_embedded_root(),
+        Err(_) if policy == RootPolicy::TufOrEmbedded => load_embedded_root(),
+        Err(e) => Err(format!("could not establish the Sigstore trust root: {e}")),
     }
 }
 
@@ -774,6 +795,8 @@ mod tests {
             offline.is_err(),
             "tampered TUF cache must fail closed, not fall back to embedded root: {offline:?}"
         );
+        let (_, repaired) = load_trusted_root().await.unwrap();
+        assert_eq!(repaired, TrustRootSource::Tuf);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -783,12 +806,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         std::env::set_var("XDG_CACHE_HOME", &dir);
-        let result = load_trusted_root_offline().await;
-        let _ = std::fs::remove_dir_all(&dir);
+        let default_result = load_trusted_root_offline().await;
         assert!(
-            result.is_err(),
-            "TUF load with no cache must error, not fall back to embedded root: {result:?}"
+            default_result.is_err(),
+            "TUF load with no cache must error, not fall back to embedded root: {default_result:?}"
         );
+
+        let opt_in = load_trusted_root_offline_with_policy(RootPolicy::TufOrEmbedded).await;
+        assert_eq!(
+            opt_in.unwrap().1,
+            TrustRootSource::Embedded,
+            "opt-in policy must fall back to embedded root"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

@@ -2,8 +2,8 @@ include!(concat!(env!("OUT_DIR"), "/elf_claim.rs"));
 
 use clap::Parser;
 use provenance_core::{
-    bundle_link_file, load_trusted_root, verdict_text, verify_file, BundleFile, GithubProvider,
-    Options, Provider, RekorProvider, Report, Status, WebBundle,
+    bundle_link_file, load_trusted_root_with_policy, verdict_text, verify_file, BundleFile,
+    GithubProvider, Options, Provider, RekorProvider, Report, RootPolicy, Status, WebBundle,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -32,6 +32,9 @@ enum Cli {
         /// Also search the public Rekor v1 log by hash (sends the hash to a second service)
         #[arg(long)]
         rekor: bool,
+        /// Allow fallback to the embedded trust root if TUF loading fails
+        #[arg(long)]
+        allow_embedded_root: bool,
         #[arg(long)]
         json: bool,
     },
@@ -155,6 +158,7 @@ async fn run() -> Result<u8, String> {
         bundle_url,
         web_bundle,
         rekor,
+        allow_embedded_root,
         json,
     } = Cli::parse();
     let token = std::env::var("GH_TOKEN")
@@ -195,7 +199,12 @@ async fn run() -> Result<u8, String> {
     if rekor {
         providers.push(Box::new(RekorProvider::default()));
     }
-    let (root, source) = load_trusted_root().await?;
+    let root_policy = if allow_embedded_root {
+        RootPolicy::TufOrEmbedded
+    } else {
+        RootPolicy::Tuf
+    };
+    let (root, source) = load_trusted_root_with_policy(root_policy).await?;
     let report = verify_file(&file, &Options { repo }, &providers, &root, source).await?;
     if json {
         let mut value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
@@ -290,5 +299,53 @@ mod tests {
             assert_eq!(exit_code(&report(status, None)), code);
             assert_eq!(exit_code(&report(status, Some("o/r"))), code);
         }
+    }
+
+    #[test]
+    fn cli_flags_support_allow_embedded_root() {
+        let cli = Cli::try_parse_from([
+            "sigstore-shell-cli",
+            "verify",
+            "foo.exe",
+            "--allow-embedded-root",
+        ])
+        .unwrap();
+        match cli {
+            Cli::Verify {
+                allow_embedded_root,
+                ..
+            } => assert!(allow_embedded_root),
+        }
+        let cli_default = Cli::try_parse_from(["sigstore-shell-cli", "verify", "foo.exe"]).unwrap();
+        match cli_default {
+            Cli::Verify {
+                allow_embedded_root,
+                ..
+            } => assert!(!allow_embedded_root),
+        }
+    }
+
+    #[tokio::test]
+    async fn default_policy_errors_when_tuf_unavailable_and_allow_embedded_root_yields_embedded() {
+        let dir = std::env::temp_dir().join(format!("cli-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::set_var("XDG_CACHE_HOME", &dir);
+
+        let default_res =
+            provenance_core::load_trusted_root_offline_with_policy(RootPolicy::Tuf).await;
+        assert!(
+            default_res.is_err(),
+            "default policy must error without TUF: {default_res:?}"
+        );
+
+        let fallback_res =
+            provenance_core::load_trusted_root_offline_with_policy(RootPolicy::TufOrEmbedded).await;
+        assert_eq!(
+            fallback_res.unwrap().1,
+            TrustRootSource::Embedded,
+            "--allow-embedded-root policy must yield Embedded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
