@@ -115,6 +115,7 @@ impl Cache {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn put(
         &self,
         sha: &str,
