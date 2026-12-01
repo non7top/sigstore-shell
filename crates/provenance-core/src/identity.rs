@@ -2,11 +2,17 @@ use serde::{Deserialize, Serialize};
 use sigstore_verify::crypto::CertificateInfo;
 use sigstore_verify::SubjectAltName;
 
+/// The OIDC issuer of GitHub Actions; only certificates issued for it name a GitHub repository.
+pub const GITHUB_ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
+
 /// What the Fulcio certificate says about the build. Every field is a certificate claim.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Identity {
     pub repo: Option<String>,
     pub owner: Option<String>,
+    /// GitHub's immutable id of the repository; unlike `repo` it survives renames and transfers.
+    pub repo_id: Option<String>,
+    pub owner_id: Option<String>,
     pub workflow: Option<String>,
     pub git_ref: Option<String>,
     pub commit: Option<String>,
@@ -27,18 +33,31 @@ impl Identity {
     pub(crate) fn from_certificate(cert: &CertificateInfo, signed_at: Option<String>) -> Self {
         let ci = &cert.ci_claims;
         let legacy = &ci.deprecated_github;
-        let repo = ci
-            .source_repository_uri
-            .as_deref()
-            .and_then(strip_host)
-            .map(str::to_string)
-            .or_else(|| legacy.workflow_repository.clone());
-        let owner = ci
-            .source_repository_owner_uri
-            .as_deref()
-            .and_then(strip_host)
-            .map(str::to_string)
-            .or_else(|| repo.as_ref()?.split('/').next().map(str::to_string));
+        let github = cert.issuer.as_deref() == Some(GITHUB_ACTIONS_ISSUER);
+        let repo = github
+            .then(|| {
+                ci.source_repository_uri
+                    .as_deref()
+                    .and_then(strip_host)
+                    .map(str::to_string)
+                    .or_else(|| legacy.workflow_repository.clone())
+            })
+            .flatten();
+        let owner = github
+            .then(|| {
+                ci.source_repository_owner_uri
+                    .as_deref()
+                    .and_then(strip_host)
+                    .map(str::to_string)
+                    .or_else(|| repo.as_ref()?.split('/').next().map(str::to_string))
+            })
+            .flatten();
+        let repo_id = github
+            .then(|| ci.source_repository_identifier.clone())
+            .flatten();
+        let owner_id = github
+            .then(|| ci.source_repository_owner_identifier.clone())
+            .flatten();
         let san = cert.identity.as_ref().map(|i| i.to_string());
         let san_uri = match &cert.identity {
             Some(SubjectAltName::Uri(u)) => Some(u.clone()),
@@ -63,6 +82,8 @@ impl Identity {
         Self {
             repo,
             owner,
+            repo_id,
+            owner_id,
             workflow,
             git_ref: ci
                 .source_repository_ref

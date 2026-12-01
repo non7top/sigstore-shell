@@ -512,6 +512,9 @@ pub async fn verify_digest_keeping_bundle(
                 };
                 if let Some(k) = chosen {
                     let (i, identity, is_prov) = verified.swap_remove(k);
+                    if let Some(note) = other_issuer_note(provider.name(), &identity) {
+                        report.notes.push(note);
+                    }
                     if !rejected.is_empty() {
                         report.notes.push(format!(
                             "{}: {} other attestation(s) did not verify against the public Sigstore root: {}",
@@ -569,6 +572,22 @@ pub async fn verify_digest_keeping_bundle(
         report.notes.push(text);
     }
     Ok((report, None))
+}
+
+/// Why a verified certificate names no repository, when the cause is that GitHub Actions did not issue it.
+fn other_issuer_note(provider: &str, identity: &Identity) -> Option<String> {
+    if identity.repo.is_some()
+        || identity.issuer.as_deref() == Some(crate::identity::GITHUB_ACTIONS_ISSUER)
+    {
+        return None;
+    }
+    let who = identity
+        .issuer
+        .as_deref()
+        .map_or("no issuer".to_string(), |i| format!("the issuer {i}"));
+    Some(format!(
+        "{provider}: the certificate comes from {who}, not GitHub Actions, so it names no GitHub repository"
+    ))
 }
 
 /// Whether an identity's repo is not the expected one; a certificate with no repo never matches.
@@ -784,6 +803,66 @@ mod tests {
         assert!(!fetched.notes.iter().any(|n| n == EMBEDDED_ROOT_NOTE));
     }
 
+    #[test]
+    fn only_a_github_actions_certificate_names_a_repository_and_its_ids() {
+        let root = TrustedRoot::from_json(SIGSTORE_PRODUCTION_TRUSTED_ROOT).unwrap();
+        let verifier = Verifier::new(&root).unwrap();
+        let bundle = Bundle::from_json(BUNDLE).unwrap();
+        let digest = Sha256Hash::from_hex(DIGEST).unwrap();
+        let result = verifier
+            .verify(digest, &bundle, &VerificationPolicy::any_identity())
+            .unwrap();
+        let mut cert = result.certificate().unwrap().clone();
+
+        let real = Identity::from_certificate(&cert, None);
+        assert_eq!(real.repo.as_deref(), Some("cli/cli"));
+        assert_eq!(real.owner.as_deref(), Some("cli"));
+        assert_eq!(real.repo_id.as_deref(), Some("212613049"));
+        assert_eq!(real.owner_id.as_deref(), Some("59704711"));
+
+        for issuer in [
+            Some("https://accounts.google.com"),
+            Some("https://token.actions.githubusercontent.com.evil.example"),
+            None,
+        ] {
+            cert.issuer = issuer.map(str::to_string);
+            let other = Identity::from_certificate(&cert, None);
+            assert_eq!(other.repo, None, "{issuer:?}");
+            assert_eq!(other.owner, None, "{issuer:?}");
+            assert_eq!(other.repo_id, None, "{issuer:?}");
+            assert_eq!(other.owner_id, None, "{issuer:?}");
+            assert_eq!(other.issuer.as_deref(), issuer);
+            assert!(is_mismatch(other.repo.as_deref(), Some("cli/cli")));
+        }
+    }
+
+    #[test]
+    fn a_certificate_from_another_issuer_gets_a_note_naming_it() {
+        let other = Identity {
+            issuer: Some("https://accounts.google.com".into()),
+            ..Identity::default()
+        };
+        assert_eq!(
+            other_issuer_note("github", &other).as_deref(),
+            Some("github: the certificate comes from the issuer https://accounts.google.com, not GitHub Actions, so it names no GitHub repository")
+        );
+        let none = Identity::default();
+        assert!(other_issuer_note("github", &none)
+            .unwrap()
+            .contains("no issuer"));
+        let gh = Identity {
+            repo: Some("cli/cli".into()),
+            issuer: Some(crate::identity::GITHUB_ACTIONS_ISSUER.into()),
+            ..Identity::default()
+        };
+        assert_eq!(other_issuer_note("github", &gh), None);
+        let gh_without_repo = Identity {
+            issuer: Some(crate::identity::GITHUB_ACTIONS_ISSUER.into()),
+            ..Identity::default()
+        };
+        assert_eq!(other_issuer_note("github", &gh_without_repo), None);
+    }
+
     #[tokio::test]
     async fn real_bundle_verifies_and_identity_comes_from_certificate() {
         let r = run(Mock::Bundle, DIGEST, Some("CLI/cli")).await;
@@ -791,6 +870,12 @@ mod tests {
         let id = r.identity.unwrap();
         assert_eq!(id.repo.as_deref(), Some("cli/cli"));
         assert_eq!(id.owner.as_deref(), Some("cli"));
+        assert_eq!(id.repo_id.as_deref(), Some("212613049"));
+        assert_eq!(id.owner_id.as_deref(), Some("59704711"));
+        assert_eq!(
+            id.issuer.as_deref(),
+            Some("https://token.actions.githubusercontent.com")
+        );
         assert_eq!(
             id.workflow.as_deref(),
             Some(".github/workflows/deployment.yml")
