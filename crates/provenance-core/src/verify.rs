@@ -124,6 +124,49 @@ pub fn load_embedded_root() -> Result<(TrustedRoot, TrustRootSource), String> {
 /// Note added to a report when a cached bundle is served because the live lookup failed.
 pub const CACHED_FALLBACK_NOTE: &str = "Cached result used because live lookup could not answer.";
 
+const LOW_REMAINING: u64 = 10;
+
+pub const EXIT_VERIFIED: u8 = 0;
+pub const EXIT_NO_ATTESTATION: u8 = 10;
+pub const EXIT_MISMATCH: u8 = 11;
+pub const EXIT_LOOKUP_FAILED: u8 = 12;
+pub const EXIT_VERIFICATION_FAILED: u8 = 13;
+pub const EXIT_NOT_CHECKED: u8 = 14;
+/// Exit code for "verified, but no repo was expected": the signature is valid, yet nothing was
+/// compared with it, so a script that tests for 0 must not read it as a provenance check.
+pub const EXIT_UNCONSTRAINED: u8 = 15;
+/// Exit code for "verified, but the file embedded a different repo claim than the verified attestation".
+pub const EXIT_CLAIM_OVERRIDDEN: u8 = 16;
+/// Exit code for "verified, but the signature is a plain message signature, not build provenance".
+pub const EXIT_SIGNATURE_ONLY: u8 = 17;
+/// Exit code for "verified from the local cache because the live lookup failed".
+pub const EXIT_CACHED_FALLBACK: u8 = 18;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Good,
+    Neutral,
+    Warn,
+    Bad,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Judgement {
+    pub outcome: Outcome,
+    pub headline: String,
+    pub exit_code: u8,
+    pub notes: Vec<String>,
+}
+
+pub fn reset_clock(epoch: u64, tz: &jiff::tz::TimeZone) -> Option<String> {
+    let ts = jiff::Timestamp::from_second(i64::try_from(epoch).ok()?).ok()?;
+    Some(
+        ts.to_zoned_datetime(tz.clone())
+            .strftime("%H:%M")
+            .to_string(),
+    )
+}
+
 impl Report {
     pub fn claim_overridden(&self) -> bool {
         self.status == Status::Verified && self.claim_conflict
@@ -139,6 +182,89 @@ impl Report {
 
     pub fn is_cached_fallback(&self) -> bool {
         self.notes.iter().any(|n| n == CACHED_FALLBACK_NOTE)
+    }
+
+    pub fn judge(&self) -> Judgement {
+        self.judge_in(&jiff::tz::TimeZone::system())
+    }
+
+    pub fn judge_in(&self, tz: &jiff::tz::TimeZone) -> Judgement {
+        let exit_code = if self.claim_overridden() {
+            EXIT_CLAIM_OVERRIDDEN
+        } else if self.signature_only() {
+            EXIT_SIGNATURE_ONLY
+        } else if self.unconstrained() {
+            EXIT_UNCONSTRAINED
+        } else if self.status == Status::Verified && self.is_cached_fallback() {
+            EXIT_CACHED_FALLBACK
+        } else {
+            match self.status {
+                Status::Verified => EXIT_VERIFIED,
+                Status::NoAttestation => EXIT_NO_ATTESTATION,
+                Status::Mismatch => EXIT_MISMATCH,
+                Status::LookupFailed => EXIT_LOOKUP_FAILED,
+                Status::VerificationFailed => EXIT_VERIFICATION_FAILED,
+                Status::NotChecked => EXIT_NOT_CHECKED,
+            }
+        };
+
+        let verdict = verdict_text(self, self.claimed_repo.as_deref());
+        let (outcome, headline) = match self.status {
+            Status::Verified => {
+                let names_repo = self.identity.as_ref().is_some_and(|i| i.repo.is_some());
+                let outcome = if self.claim_overridden() || self.is_cached_fallback() {
+                    Outcome::Warn
+                } else if self.unconstrained() || !names_repo || !self.is_provenance {
+                    Outcome::Neutral
+                } else {
+                    Outcome::Good
+                };
+                (outcome, verdict.clone().unwrap_or_default())
+            }
+            Status::Mismatch => (Outcome::Bad, verdict.clone().unwrap_or_default()),
+            Status::NoAttestation => (Outcome::Neutral, verdict.clone().unwrap_or_default()),
+            Status::LookupFailed => {
+                let rate = self.rate_limit.as_ref();
+                let left = rate.and_then(|r| r.remaining);
+                let headline = match left {
+                    Some(0) => {
+                        let again = rate
+                            .and_then(|r| r.reset_epoch)
+                            .and_then(|e| reset_clock(e, tz))
+                            .map_or(String::new(), |t| format!(" after {t}"));
+                        format!(
+                            "Lookup failed: GitHub's request limit is used up. Try again{again}."
+                        )
+                    }
+                    Some(n) if n <= LOW_REMAINING => format!(
+                        "Lookup failed: could not tell whether an attestation exists. \
+                         Only {n} GitHub requests are left this hour for this IP."
+                    ),
+                    _ => "Lookup failed: could not tell whether an attestation exists.".to_string(),
+                };
+                (Outcome::Warn, headline)
+            }
+            Status::VerificationFailed => (
+                Outcome::Bad,
+                "Verification failed: an attestation exists but did not verify. Do not rely on it."
+                    .to_string(),
+            ),
+            Status::NotChecked => (Outcome::Neutral, "Nothing was looked up.".to_string()),
+        };
+
+        let notes = self
+            .notes
+            .iter()
+            .filter(|n| verdict.as_deref() != Some(n.as_str()))
+            .cloned()
+            .collect();
+
+        Judgement {
+            outcome,
+            headline,
+            exit_code,
+            notes,
+        }
     }
 }
 
@@ -1158,5 +1284,108 @@ mod tests {
             "expected note about unreadable PE file, got: {:?}",
             report.notes
         );
+    }
+
+    #[test]
+    fn judge_covers_status_repo_cert_provider_matrix() {
+        let statuses = [
+            Status::Verified,
+            Status::Mismatch,
+            Status::NoAttestation,
+            Status::LookupFailed,
+            Status::VerificationFailed,
+            Status::NotChecked,
+        ];
+        let queried_repos = [None, Some("o/r")];
+        let cert_repos = [None, Some("o/r")];
+        let providers = [None, Some("github"), Some("rekor-v1"), Some("bundle-file")];
+
+        for status in statuses {
+            for queried in queried_repos {
+                for cert in cert_repos {
+                    for provider in providers {
+                        let rep = Report {
+                            status,
+                            file_sha256: "ab".repeat(32),
+                            claimed_repo: queried.map(str::to_string),
+                            queried_repo: queried.map(str::to_string),
+                            provider: provider.map(str::to_string),
+                            identity: cert.map(|r| Identity {
+                                repo: Some(r.to_string()),
+                                ..Identity::default()
+                            }),
+                            is_provenance: true,
+                            claim_conflict: false,
+                            attestation_id: None,
+                            log_index: None,
+                            rate_limit: None,
+                            trust_root: TrustRootSource::Tuf,
+                            notes: vec![],
+                            searched: vec![],
+                        };
+                        let j = rep.judge_in(&jiff::tz::TimeZone::UTC);
+                        assert!(!j.headline.is_empty());
+                        match status {
+                            Status::Verified => {
+                                if queried.is_none() {
+                                    assert_eq!(j.exit_code, EXIT_UNCONSTRAINED);
+                                    assert_eq!(j.outcome, Outcome::Neutral);
+                                } else if cert.is_some() {
+                                    assert_eq!(j.exit_code, EXIT_VERIFIED);
+                                    assert_eq!(j.outcome, Outcome::Good);
+                                } else {
+                                    assert_eq!(j.exit_code, EXIT_VERIFIED);
+                                    assert_eq!(j.outcome, Outcome::Neutral);
+                                }
+                            }
+                            Status::Mismatch => {
+                                assert_eq!(j.exit_code, EXIT_MISMATCH);
+                                assert_eq!(j.outcome, Outcome::Bad);
+                            }
+                            Status::NoAttestation => {
+                                assert_eq!(j.exit_code, EXIT_NO_ATTESTATION);
+                                assert_eq!(j.outcome, Outcome::Neutral);
+                            }
+                            Status::LookupFailed => {
+                                assert_eq!(j.exit_code, EXIT_LOOKUP_FAILED);
+                                assert_eq!(j.outcome, Outcome::Warn);
+                            }
+                            Status::VerificationFailed => {
+                                assert_eq!(j.exit_code, EXIT_VERIFICATION_FAILED);
+                                assert_eq!(j.outcome, Outcome::Bad);
+                            }
+                            Status::NotChecked => {
+                                assert_eq!(j.exit_code, EXIT_NOT_CHECKED);
+                                assert_eq!(j.outcome, Outcome::Neutral);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cached fallback must never exit 0 or be judged Good (#107).
+        let cached_rep = Report {
+            status: Status::Verified,
+            file_sha256: "ab".repeat(32),
+            claimed_repo: Some("o/r".into()),
+            queried_repo: Some("o/r".into()),
+            provider: Some("github".into()),
+            identity: Some(Identity {
+                repo: Some("o/r".into()),
+                ..Identity::default()
+            }),
+            is_provenance: true,
+            claim_conflict: false,
+            attestation_id: None,
+            log_index: None,
+            rate_limit: None,
+            trust_root: TrustRootSource::Tuf,
+            notes: vec![CACHED_FALLBACK_NOTE.to_string()],
+            searched: vec!["github".into()],
+        };
+        let cached_j = cached_rep.judge_in(&jiff::tz::TimeZone::UTC);
+        assert_eq!(cached_j.exit_code, EXIT_CACHED_FALLBACK);
+        assert_eq!(cached_j.outcome, Outcome::Warn);
     }
 }

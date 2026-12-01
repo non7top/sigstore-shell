@@ -1,7 +1,7 @@
 use crate::links::{
     attestation_url, commit_url, log_entry_url, run_url, short_commit, workflow_url, Link,
 };
-use provenance_core::{verdict_text, Identity, Report, Status};
+use provenance_core::{reset_clock, Identity, Report, Status};
 pub use provenance_core::{Claim, Phase};
 
 #[derive(Debug, Clone)]
@@ -83,6 +83,17 @@ impl Outcome {
             Self::Bad => "\u{2716}",
             Self::Neutral => "\u{2013}",
             Self::Warn => "\u{26A0}",
+        }
+    }
+}
+
+impl From<provenance_core::Outcome> for Outcome {
+    fn from(o: provenance_core::Outcome) -> Self {
+        match o {
+            provenance_core::Outcome::Good => Self::Good,
+            provenance_core::Outcome::Neutral => Self::Neutral,
+            provenance_core::Outcome::Warn => Self::Warn,
+            provenance_core::Outcome::Bad => Self::Bad,
         }
     }
 }
@@ -258,17 +269,6 @@ impl View {
     }
 }
 
-const LOW_REMAINING: u64 = 10;
-
-fn reset_clock(epoch: u64, tz: &jiff::tz::TimeZone) -> Option<String> {
-    let ts = jiff::Timestamp::from_second(i64::try_from(epoch).ok()?).ok()?;
-    Some(
-        ts.to_zoned_datetime(tz.clone())
-            .strftime("%H:%M")
-            .to_string(),
-    )
-}
-
 /// Plain label until a lookup in this tab has shown the count, then e.g. "Verify  52/60".
 pub fn verify_label(base: &str, rate: Option<Rate>) -> String {
     match rate {
@@ -380,6 +380,7 @@ struct RepoLine {
 struct Done {
     outcome: Outcome,
     headline: String,
+    notes: Vec<String>,
     /// Set when the certificate names a repository to show instead of the claim.
     repo: Option<RepoLine>,
     links: Vec<Link>,
@@ -387,54 +388,10 @@ struct Done {
 }
 
 fn done_view(report: &Report, claim: &Claim, env: &Env) -> Done {
+    let judgement = report.judge_in(&env.tz);
     let mut rows = Vec::new();
-    let mut outcome = Outcome::Bad;
-    let headline = match report.status {
-        Status::Verified => {
-            // Green says "built by this repo"; a certificate without a repo or a plain message signature only signs the file.
-            let names_repo = report.identity.as_ref().is_some_and(|i| i.repo.is_some());
-            outcome = if report.unconstrained() {
-                Outcome::Neutral
-            } else if names_repo && report.is_provenance {
-                Outcome::Good
-            } else {
-                Outcome::Neutral
-            };
-            verdict_text(report, claim.repo()).unwrap_or_default()
-        }
-        Status::Mismatch => verdict_text(report, claim.repo()).unwrap_or_default(),
-        Status::NoAttestation => {
-            outcome = Outcome::Neutral;
-            verdict_text(report, claim.repo()).unwrap_or_default()
-        }
-        Status::LookupFailed => {
-            outcome = Outcome::Warn;
-            let rate = report.rate_limit.as_ref();
-            let left = rate.and_then(|r| r.remaining);
-            match left {
-                Some(0) => {
-                    let again = rate
-                        .and_then(|r| r.reset_epoch)
-                        .and_then(|e| reset_clock(e, &env.tz))
-                        .map_or(String::new(), |t| format!(" after {t}"));
-                    format!("Lookup failed: GitHub's request limit is used up. Try again{again}.")
-                }
-                Some(n) if n <= LOW_REMAINING => format!(
-                    "Lookup failed: could not tell whether an attestation exists. \
-                     Only {n} GitHub requests are left this hour for this IP."
-                ),
-                _ => "Lookup failed: could not tell whether an attestation exists.".to_string(),
-            }
-        }
-        Status::VerificationFailed => {
-            "Verification failed: an attestation exists but did not verify. Do not rely on it."
-                .to_string()
-        }
-        Status::NotChecked => {
-            outcome = Outcome::Neutral;
-            "Nothing was looked up.".to_string()
-        }
-    };
+    let outcome = Outcome::from(judgement.outcome);
+    let headline = judgement.headline;
     let mut repo = None;
     let mut links = Vec::new();
     if let Some(id) = &report.identity {
@@ -479,6 +436,7 @@ fn done_view(report: &Report, claim: &Claim, env: &Env) -> Done {
     Done {
         outcome,
         headline,
+        notes: judgement.notes,
         repo,
         links,
         rows,
@@ -576,16 +534,10 @@ pub fn view_in(claim: &Claim, state: &State, rekor: bool, env: &Env) -> View {
             v.headline = d.headline;
             v.links = d.links;
             v.rows = d.rows;
-            let verdict = verdict_text(report, claim.repo());
-            v.notes = report
+            v.notes = d
                 .notes
-                .iter()
-                .filter(|n| {
-                    !n.starts_with(CACHED_NOTE)
-                        && *n != CLEARED_NOTE
-                        && verdict.as_deref() != Some(n.as_str())
-                })
-                .cloned()
+                .into_iter()
+                .filter(|n| !n.starts_with(CACHED_NOTE) && n != CLEARED_NOTE)
                 .collect();
             v.rate_line = rate_line(report, &env.tz);
             v.cache_line = cached_line(report, &env.tz);
@@ -1396,5 +1348,63 @@ mod tests {
         );
         assert_eq!(format_time("garbage"), "garbage");
         assert_eq!(format_epoch(0), "1970-01-01 00:00:00 UTC");
+    }
+
+    #[test]
+    fn view_derives_outcome_and_headline_from_judgement() {
+        let statuses = [
+            Status::Verified,
+            Status::Mismatch,
+            Status::NoAttestation,
+            Status::LookupFailed,
+            Status::VerificationFailed,
+            Status::NotChecked,
+        ];
+        let queried_repos = [None, Some("cli/cli")];
+        let cert_repos = [None, Some("cli/cli")];
+        let providers = [None, Some("github"), Some("rekor-v1"), Some("bundle-file")];
+
+        for status in statuses {
+            for queried in queried_repos {
+                for cert in cert_repos {
+                    for provider in providers {
+                        let rep = Report {
+                            status,
+                            claimed_repo: queried.map(str::to_string),
+                            queried_repo: queried.map(str::to_string),
+                            provider: provider.map(str::to_string),
+                            identity: cert.map(|r| Identity {
+                                repo: Some(r.to_string()),
+                                ..Identity::default()
+                            }),
+                            ..report(status)
+                        };
+                        let claim = match queried {
+                            Some(r) => Claim::Repo(r.to_string()),
+                            None => Claim::Absent,
+                        };
+                        let j = rep.judge_in(&jiff::tz::TimeZone::UTC);
+                        let v = view(&claim, &State::Done(Box::new(rep)), false);
+                        assert_eq!(v.outcome, Outcome::from(j.outcome));
+                        assert_eq!(v.headline, j.headline);
+                    }
+                }
+            }
+        }
+
+        let mut cached_rep = report(Status::Verified);
+        cached_rep.identity = Some(Identity {
+            repo: Some("cli/cli".into()),
+            ..Identity::default()
+        });
+        cached_rep
+            .notes
+            .push(provenance_core::CACHED_FALLBACK_NOTE.to_string());
+        let cached_view = view(
+            &Claim::Repo("cli/cli".into()),
+            &State::Done(Box::new(cached_rep)),
+            false,
+        );
+        assert_eq!(cached_view.outcome, Outcome::Warn);
     }
 }

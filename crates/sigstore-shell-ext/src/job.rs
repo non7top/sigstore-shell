@@ -116,6 +116,7 @@ where
 {
     let hooks = Hooks {
         on_progress: Some(Box::new(|p| progress(p))),
+        on_note: None,
         is_cancelled: Some(Box::new(|| cancel.load(Ordering::Relaxed))),
     };
     provenance_core::check::resolve(

@@ -24,7 +24,7 @@ pub use bundle_file::BundleFile;
 pub use cache::Cache;
 pub use check::{
     check, check_with, format_epoch, now_secs, plan_providers, remember, CheckError, CheckRequest,
-    CheckResult, Hooks, Phase, CACHED_NOTE,
+    CheckResult, Hooks, NoteHook, Phase, CACHED_NOTE,
 };
 pub use claim::{
     bundle_link, bundle_link_file, read_bundle_url, read_bundle_url_file, read_claim,
@@ -45,9 +45,12 @@ pub use sigstore_verify::types::Bundle;
 pub use subject::Subject;
 pub use verify::{
     load_embedded_root, load_trusted_root, load_trusted_root_offline,
-    load_trusted_root_offline_with_policy, load_trusted_root_with_policy, verdict_text,
-    verify_digest, verify_digest_keeping_bundle, verify_file, Options, Report, RootPolicy, Status,
-    TrustRootSource, CACHED_FALLBACK_NOTE,
+    load_trusted_root_offline_with_policy, load_trusted_root_with_policy, reset_clock,
+    verdict_text, verify_digest, verify_digest_keeping_bundle, verify_file, Judgement, Options,
+    Outcome, Report, RootPolicy, Status, TrustRootSource, CACHED_FALLBACK_NOTE,
+    EXIT_CACHED_FALLBACK, EXIT_CLAIM_OVERRIDDEN, EXIT_LOOKUP_FAILED, EXIT_MISMATCH,
+    EXIT_NOT_CHECKED, EXIT_NO_ATTESTATION, EXIT_SIGNATURE_ONLY, EXIT_UNCONSTRAINED,
+    EXIT_VERIFICATION_FAILED, EXIT_VERIFIED,
 };
 pub use web_bundle::{guess_release_bundle_url, WebBundle};
 pub use zone::{referrer_from_zone_identifier, MAX_ZONE_BYTES};
