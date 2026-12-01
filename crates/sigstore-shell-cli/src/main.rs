@@ -1,10 +1,7 @@
 include!(concat!(env!("OUT_DIR"), "/elf_claim.rs"));
 
 use clap::Parser;
-use provenance_core::{
-    bundle_link_file, load_trusted_root_with_policy, verdict_text, verify_file, BundleFile,
-    GithubProvider, Options, Provider, RekorProvider, Report, RootPolicy, Status, WebBundle,
-};
+use provenance_core::{check, CheckRequest, CheckResult, Hooks, Status};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -21,10 +18,10 @@ enum Cli {
         #[arg(long)]
         repo: Option<String>,
         /// Verify against this bundle file instead of asking GitHub (no network lookup)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["bundle_url", "rekor", "web_bundle"])]
         bundle: Option<PathBuf>,
         /// Verify against a bundle downloaded from this https URL instead of asking GitHub (sends a request to that host)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["bundle", "rekor", "web_bundle"])]
         bundle_url: Option<String>,
         /// Also download the bundle that the file itself names (its embedded link), after the other lookups (sends a request to that host)
         #[arg(long)]
@@ -32,6 +29,9 @@ enum Cli {
         /// Also search the public Rekor v1 log by hash (sends the hash to a second service)
         #[arg(long)]
         rekor: bool,
+        /// Skip the local user cache and query providers now
+        #[arg(long)]
+        refresh: bool,
         /// Allow fallback to the embedded trust root if TUF loading fails
         #[arg(long)]
         allow_embedded_root: bool,
@@ -40,62 +40,33 @@ enum Cli {
     },
 }
 
-/// Exit code for "verified, but no repo was expected": the signature is valid, yet nothing was
-/// compared with it, so a script that tests for 0 must not read it as a provenance check.
-const EXIT_UNCONSTRAINED: u8 = 15;
-/// Exit code for "verified, but the file embedded a different repo claim than the verified attestation".
-const EXIT_CLAIM_OVERRIDDEN: u8 = 16;
-/// Exit code for "verified, but the signature is a plain message signature, not build provenance".
-const EXIT_SIGNATURE_ONLY: u8 = 17;
-
-fn exit_code(report: &Report) -> u8 {
-    if report.claim_overridden() {
-        return EXIT_CLAIM_OVERRIDDEN;
-    }
-    if report.signature_only() {
-        return EXIT_SIGNATURE_ONLY;
-    }
-    if report.unconstrained() {
-        return EXIT_UNCONSTRAINED;
-    }
-    match report.status {
-        Status::Verified => 0,
-        Status::NoAttestation => 10,
-        Status::Mismatch => 11,
-        Status::LookupFailed => 12,
-        Status::VerificationFailed => 13,
-        Status::NotChecked => 14,
-    }
-}
-
-fn print_text(report: &Report) {
-    let verdict = verdict_text(report, None);
-    let headline = match report.status {
-        Status::Verified | Status::Mismatch | Status::NoAttestation => {
-            verdict.clone().unwrap_or_default()
-        }
-        Status::LookupFailed => {
-            "LOOKUP FAILED (could not tell whether an attestation exists)".to_string()
-        }
-        Status::VerificationFailed => "ATTESTATION DID NOT VERIFY".to_string(),
-        Status::NotChecked => {
-            "NOT CHECKED (no repo to ask about; pass --repo, --bundle, --bundle-url, --web-bundle or --rekor)"
-                .to_string()
-        }
-    };
-    println!("{headline}");
+fn print_text(result: &CheckResult, already_shown: &[String]) {
+    let report = &result.report;
+    let judgement = &result.judgement;
+    println!("{}", judgement.headline);
     if report.claim_overridden() {
         println!(
-            "CLAIM OVERRIDDEN: this file claims a different repo than the verified attestation (exit {EXIT_CLAIM_OVERRIDDEN})"
+            "CLAIM OVERRIDDEN: this file claims a different repo than the verified attestation (exit {})",
+            judgement.exit_code
         );
     }
     if report.signature_only() {
         println!(
-            "NOT BUILD PROVENANCE: this is a signature on this file, not build provenance (exit {EXIT_SIGNATURE_ONLY})"
+            "NOT BUILD PROVENANCE: this is a signature on this file, not build provenance (exit {})",
+            judgement.exit_code
         );
     }
     if report.unconstrained() {
         println!("pass --repo owner/repo to check it");
+    }
+    if report.status == Status::Verified && report.is_cached_fallback() {
+        println!(
+            "CACHED FALLBACK: live lookup failed; pass --refresh to skip the cache (exit {})",
+            judgement.exit_code
+        );
+    }
+    if report.status == Status::NotChecked {
+        println!("pass --repo, --bundle, --bundle-url, --web-bundle or --rekor");
     }
     println!("sha256:  {}", report.file_sha256);
     match &report.claimed_repo {
@@ -126,10 +97,10 @@ fn print_text(report: &Report) {
             }
         }
     }
-    for note in report
+    for note in judgement
         .notes
         .iter()
-        .filter(|n| verdict.as_deref() != Some(n.as_str()))
+        .filter(|n| !already_shown.contains(n))
     {
         println!("note: {note}");
     }
@@ -152,6 +123,7 @@ async fn run() -> Result<u8, String> {
         bundle_url,
         web_bundle,
         rekor,
+        refresh,
         allow_embedded_root,
         json,
     } = Cli::parse();
@@ -159,45 +131,27 @@ async fn run() -> Result<u8, String> {
         .ok()
         .filter(|t| !t.is_empty())
         .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty()));
-    let mut providers: Vec<Box<dyn Provider>> = Vec::new();
-    let explicit = bundle.is_some() || bundle_url.is_some();
-    if let Some(path) = bundle {
-        providers.push(Box::new(BundleFile::new(path)));
-    }
-    if let Some(url) = bundle_url {
-        let web = WebBundle::new(&url)?;
-        eprintln!("note: downloading the bundle from {}", web.host());
-        providers.push(Box::new(web));
-    }
-    if !explicit {
-        providers.push(Box::new(GithubProvider::new(token)));
-        if let Some(sidecar) = BundleFile::beside(&file) {
-            providers.push(Box::new(sidecar));
-        }
-    }
-    if web_bundle {
-        match bundle_link_file(&file) {
-            Some(url) => match WebBundle::from_file_link(&url) {
-                Ok(web) => {
-                    eprintln!(
-                        "note: --web-bundle downloads a bundle from {} only if the lookups before it do not verify the file",
-                        web.host()
-                    );
-                    providers.push(Box::new(web));
-                }
-                Err(e) => eprintln!("note: --web-bundle skipped, the file's link is unusable: {e}"),
-            },
-            None => eprintln!("note: --web-bundle skipped, the file has no bundle link to try"),
-        }
-    }
-    if rekor {
-        providers.push(Box::new(RekorProvider::default()));
-    }
-    let (root, source) =
-        load_trusted_root_with_policy(RootPolicy::from(allow_embedded_root)).await?;
-    let report = verify_file(&file, &Options { repo }, &providers, &root, source).await?;
+    let mut request = CheckRequest::new(file);
+    request.repo = repo;
+    request.bundle = bundle;
+    request.bundle_url = bundle_url;
+    request.rekor = rekor.then_some(true);
+    request.web_bundle = web_bundle.then_some(true);
+    request.refresh = refresh;
+    request.allow_embedded_root = allow_embedded_root;
+    request.github_token = token;
+
+    let shown_notes = std::sync::Mutex::new(Vec::new());
+    let hooks = Hooks {
+        on_note: Some(Box::new(|note| {
+            eprintln!("note: {note}");
+            shown_notes.lock().unwrap().push(note.to_string());
+        })),
+        ..Hooks::default()
+    };
+    let result = check(request, &hooks).await.map_err(|e| e.to_string())?;
     if json {
-        let mut value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+        let mut value = serde_json::to_value(&result.report).map_err(|e| e.to_string())?;
         value["built_by"] = serde_json::json!({
             "name": "sigstore-shell-cli",
             "version": provenance_core::VERSION,
@@ -208,9 +162,10 @@ async fn run() -> Result<u8, String> {
             serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
         );
     } else {
-        print_text(&report);
+        let shown = shown_notes.lock().unwrap();
+        print_text(&result, &shown);
     }
-    Ok(exit_code(&report))
+    Ok(result.judgement.exit_code)
 }
 
 #[tokio::main]
@@ -227,7 +182,10 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use provenance_core::TrustRootSource;
+    use provenance_core::{
+        Report, TrustRootSource, EXIT_CACHED_FALLBACK, EXIT_CLAIM_OVERRIDDEN, EXIT_SIGNATURE_ONLY,
+        EXIT_UNCONSTRAINED,
+    };
 
     fn report(status: Status, queried_repo: Option<&str>) -> Report {
         Report {
@@ -250,7 +208,7 @@ mod tests {
 
     #[test]
     fn verified_with_an_expected_repo_exits_0() {
-        assert_eq!(exit_code(&report(Status::Verified, Some("o/r"))), 0);
+        assert_eq!(report(Status::Verified, Some("o/r")).judge().exit_code, 0);
     }
 
     #[test]
@@ -259,21 +217,21 @@ mod tests {
         rep.claimed_repo = Some("victim/repo".to_string());
         rep.claim_conflict = true;
         // A verified result for an overridden repo must NOT exit 0 (#103)
-        assert_ne!(exit_code(&rep), 0);
+        assert_eq!(rep.judge().exit_code, EXIT_CLAIM_OVERRIDDEN);
     }
 
     #[test]
     fn verified_with_nothing_expected_does_not_exit_0() {
         let r = report(Status::Verified, None);
         assert!(r.unconstrained());
-        assert_eq!(exit_code(&r), EXIT_UNCONSTRAINED);
+        assert_eq!(r.judge().exit_code, EXIT_UNCONSTRAINED);
     }
 
     #[test]
     fn verified_signature_only_does_not_exit_0() {
         let mut rep = report(Status::Verified, Some("o/r"));
         rep.is_provenance = false;
-        assert_eq!(exit_code(&rep), EXIT_SIGNATURE_ONLY);
+        assert_eq!(rep.judge().exit_code, EXIT_SIGNATURE_ONLY);
     }
 
     #[test]
@@ -285,8 +243,8 @@ mod tests {
             (Status::VerificationFailed, 13),
             (Status::NotChecked, 14),
         ] {
-            assert_eq!(exit_code(&report(status, None)), code);
-            assert_eq!(exit_code(&report(status, Some("o/r"))), code);
+            assert_eq!(report(status, None).judge().exit_code, code);
+            assert_eq!(report(status, Some("o/r")).judge().exit_code, code);
         }
     }
 
@@ -309,8 +267,83 @@ mod tests {
         match cli_default {
             Cli::Verify {
                 allow_embedded_root,
+                refresh,
                 ..
-            } => assert!(!allow_embedded_root),
+            } => {
+                assert!(!allow_embedded_root);
+                assert!(!refresh);
+            }
+        }
+        let cli_refresh =
+            Cli::try_parse_from(["sigstore-shell-cli", "verify", "foo.exe", "--refresh"]).unwrap();
+        match cli_refresh {
+            Cli::Verify { refresh, .. } => assert!(refresh),
+        }
+    }
+
+    #[test]
+    fn cached_fallback_exits_18() {
+        let mut rep = report(Status::Verified, Some("o/r"));
+        rep.notes
+            .push(provenance_core::CACHED_FALLBACK_NOTE.to_string());
+        assert_eq!(rep.judge().exit_code, EXIT_CACHED_FALLBACK);
+    }
+
+    #[test]
+    fn explicit_bundle_flags_reject_conflicting_providers() {
+        for args in [
+            [
+                "sigstore-shell-cli",
+                "verify",
+                "f.exe",
+                "--bundle",
+                "b",
+                "--bundle-url",
+                "https://e.org/b",
+            ],
+            [
+                "sigstore-shell-cli",
+                "verify",
+                "f.exe",
+                "--bundle",
+                "b",
+                "--rekor",
+                "",
+            ],
+            [
+                "sigstore-shell-cli",
+                "verify",
+                "f.exe",
+                "--bundle",
+                "b",
+                "--web-bundle",
+                "",
+            ],
+            [
+                "sigstore-shell-cli",
+                "verify",
+                "f.exe",
+                "--bundle-url",
+                "https://e.org/b",
+                "--rekor",
+                "",
+            ],
+            [
+                "sigstore-shell-cli",
+                "verify",
+                "f.exe",
+                "--bundle-url",
+                "https://e.org/b",
+                "--web-bundle",
+                "",
+            ],
+        ] {
+            let trimmed: Vec<&str> = args.into_iter().filter(|s| !s.is_empty()).collect();
+            assert!(
+                Cli::try_parse_from(&trimmed).is_err(),
+                "expected conflict error for {:?}",
+                trimmed
+            );
         }
     }
 }

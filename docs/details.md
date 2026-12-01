@@ -16,6 +16,7 @@ sigstore-shell-cli verify app.exe --allow-embedded-root # accept the root compil
 sigstore-shell-cli verify app.exe --bundle app.exe.cosign.bundle  # verify a bundle file in hand, no GitHub lookup
 sigstore-shell-cli verify app.exe --bundle-url https://example.org/app.exe.cosign.bundle  # download the bundle, no GitHub lookup
 sigstore-shell-cli verify app.exe --web-bundle       # also download the bundle the file itself links to, after the other lookups
+sigstore-shell-cli verify app.exe --refresh          # skip the local user cache and query providers now
 sigstore-shell-cli verify app.exe --json
 ```
 
@@ -23,7 +24,7 @@ Without `--bundle`, the `app.exe.sigstore` and `app.exe.cosign.bundle` next to t
 
 `--bundle-url` downloads the bundle from an https URL you give and verifies it the same way; the URL and the host prove nothing. The request goes to that host only (the CLI prints its name first), at most 4 MiB is read, redirects must stay on https and stop after 5, and a URL with a user name or password is refused. A URL you give may point anywhere, including your own network. Like `--bundle`, it replaces the GitHub lookup. `--web-bundle` is the same download from the link the file embeds (`ProvenanceBundle`, see [project.md](../project.md#embedded-claim)); for a PE with a repo claim but no link (a release made before the link existed) it guesses `https://github.com/<repo>/releases/download/v<ProductVersion>/<file name>.cosign.bundle`, the common release layout, which is wrong for a renamed file or another tag style and then fails as an ordinary lookup error. It is off unless given, runs after the GitHub lookup and the bundle file beside the file, and before Rekor, and the CLI names the host first. Release builds embed the link to the cosign bundle of their own release asset; a file without one skips `--web-bundle` with a note. Because the link comes from the file, `--web-bundle` and the tab's web-bundle setting never connect to a loopback, private, link-local or otherwise non-public address: a link with such an address in it is skipped, a host name is resolved and only its public addresses are used, and a redirect to such an address is refused. With an HTTP proxy configured in the environment, the proxy resolves the target name itself, so only the address check on literals applies to the target; a proxy given by a name that resolves to a private address is refused the same way, and `--bundle-url` (a URL you typed, not checked) works there.
 
-`GH_TOKEN` or `GITHUB_TOKEN` is used for the GitHub API if set; without one the unauthenticated limit (60 requests per hour per IP) applies. The report prints the rate-limit headers.
+`GH_TOKEN` or `GITHUB_TOKEN` is used for the GitHub API if set; without one the unauthenticated limit (60 requests per hour per IP) applies. The report prints the rate-limit headers. When `--rekor` or `--web-bundle` are omitted, the CLI defaults to the user's `settings.json` configuration, and queries the local user cache as a fallback if the live lookup fails. Passing `--bundle` or `--bundle-url` replaces all other lookups; they cannot be combined with each other or with `--rekor` or `--web-bundle`.
 
 Outcomes and exit codes:
 
@@ -38,6 +39,7 @@ Outcomes and exit codes:
 | verified, nothing expected | 15 | A bundle verifies, but the file has no embedded repo and `--repo` was not given, so the signer was compared with nothing. Pass `--repo owner/repo` to get 0 or 11 |
 | claim overridden | 16 | Verified, but `--repo` was provided and overrode an embedded file claim that named a different repository |
 | signature only | 17 | Verified, but the signature is a plain message signature (e.g. from cosign sign-blob), not build provenance |
+| cached fallback | 18 | Verified from the local user cache because the live lookup failed (pass `--refresh` to skip the cache) |
 
 Code lives in `crates/provenance-core` (PE and ELF claim reader, SHA-256, `Provider` trait with GitHub and Rekor v1 implementations, verification through [sigstore-verify](https://crates.io/crates/sigstore-verify)) and `crates/sigstore-shell-cli`.
 

@@ -10,8 +10,8 @@ use crate::verify::{
     verify_digest_keeping_bundle, CACHED_FALLBACK_NOTE,
 };
 use crate::{
-    Bundle, BundleFile, GithubProvider, Options, Provider, RekorProvider, Report, RootPolicy,
-    Status, StoredBundle, Subject, TrustRootSource, TrustedRoot, WebBundle,
+    Bundle, BundleFile, GithubProvider, Judgement, Options, Provider, RekorProvider, Report,
+    RootPolicy, Status, StoredBundle, Subject, TrustRootSource, TrustedRoot, WebBundle,
 };
 
 pub const CACHED_NOTE: &str = "Result cached from a check on ";
@@ -75,15 +75,24 @@ impl CheckRequest {
     }
 }
 
+pub type NoteHook<'a> = Box<dyn Fn(&str) + Send + Sync + 'a>;
+
 #[derive(Default)]
 pub struct Hooks<'a> {
     pub on_progress: Option<Box<dyn Fn(Phase) + Send + Sync + 'a>>,
+    pub on_note: Option<NoteHook<'a>>,
     pub is_cancelled: Option<Box<dyn Fn() -> bool + Send + Sync + 'a>>,
+}
+
+pub struct ProviderPlan {
+    pub providers: Vec<Box<dyn Provider>>,
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct CheckResult {
     pub report: Report,
+    pub judgement: Judgement,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -103,24 +112,70 @@ pub fn plan_providers(
     web_url: Option<&str>,
     token: Option<String>,
 ) -> Result<Vec<Box<dyn Provider>>, String> {
+    plan_providers_with_notes(
+        path,
+        bundle,
+        bundle_url,
+        rekor,
+        web_url.is_some(),
+        web_url,
+        token,
+    )
+    .map(|plan| plan.providers)
+}
+
+/// Plan the provider list and any user-facing consent/skip notices for a check.
+pub fn plan_providers_with_notes(
+    path: &Path,
+    bundle: Option<&Path>,
+    bundle_url: Option<&str>,
+    rekor: bool,
+    web_bundle: bool,
+    web_url: Option<&str>,
+    token: Option<String>,
+) -> Result<ProviderPlan, String> {
     if let Some(bundle) = bundle {
-        return Ok(vec![Box::new(BundleFile::new(bundle))]);
+        return Ok(ProviderPlan {
+            providers: vec![Box::new(BundleFile::new(bundle))],
+            notes: Vec::new(),
+        });
     }
     if let Some(url) = bundle_url {
         let web = WebBundle::new(url)?;
-        return Ok(vec![Box::new(web)]);
+        let notes = vec![format!("downloading the bundle from {}", web.host())];
+        return Ok(ProviderPlan {
+            providers: vec![Box::new(web)],
+            notes,
+        });
     }
+    let mut notes = Vec::new();
     let mut providers: Vec<Box<dyn Provider>> = vec![Box::new(GithubProvider::new(token))];
     if let Some(sidecar) = BundleFile::beside(path) {
         providers.push(Box::new(sidecar));
     }
-    if let Some(web) = web_url.and_then(|u| WebBundle::from_file_link(u).ok()) {
-        providers.push(Box::new(web));
+    if web_bundle {
+        match web_url {
+            Some(url) => match WebBundle::from_file_link(url) {
+                Ok(web) => {
+                    notes.push(format!(
+                        "web-bundle downloads a bundle from {} only if the lookups before it do not verify the file",
+                        web.host()
+                    ));
+                    providers.push(Box::new(web));
+                }
+                Err(e) => notes.push(format!(
+                    "web-bundle skipped, the file's link is unusable: {e}"
+                )),
+            },
+            None => {
+                notes.push("web-bundle skipped, the file has no bundle link to try".to_string())
+            }
+        }
     }
     if rekor {
         providers.push(Box::new(RekorProvider::default()));
     }
-    Ok(providers)
+    Ok(ProviderPlan { providers, notes })
 }
 
 /// Run a complete check: hash file, plan providers, check live lookup with fallback to cache.
@@ -176,26 +231,36 @@ where
         None
     };
 
+    let mut plan_notes = Vec::new();
     let planned_providers: Vec<Box<dyn Provider>>;
     let providers = match custom_providers {
         Some(p) => p,
         None => {
-            planned_providers = plan_providers(
+            let plan = plan_providers_with_notes(
                 &request.path,
                 request.bundle.as_deref(),
                 request.bundle_url.as_deref(),
                 rekor,
+                web_bundle,
                 web_url,
                 request.github_token,
             )
             .map_err(CheckError::Failed)?;
+            planned_providers = plan.providers;
+            plan_notes = plan.notes;
             &planned_providers
         }
     };
 
+    if let Some(on_note) = &hooks.on_note {
+        for note in &plan_notes {
+            on_note(note);
+        }
+    }
+
     let cache = request.cache_dir.map(Cache::new).or_else(Cache::user);
 
-    let mut notes = Vec::new();
+    let mut notes = plan_notes;
     let claimed_repo = match subject.claim() {
         Claim::Repo(r) => Some(r.clone()),
         Claim::Invalid(claim) => {
@@ -224,7 +289,8 @@ where
     )
     .await?;
 
-    Ok(CheckResult { report })
+    let judgement = report.judge();
+    Ok(CheckResult { report, judgement })
 }
 
 async fn wait_cancelled(hooks: &Hooks<'_>) {
@@ -307,9 +373,11 @@ where
                     .await
                     {
                         cached.rate_limit = report.rate_limit;
-                        cached
-                            .notes
-                            .extend(report.notes.into_iter().skip(initial_notes.len()));
+                        for note in report.notes.into_iter().skip(initial_notes.len()) {
+                            if !cached.notes.contains(&note) {
+                                cached.notes.push(note);
+                            }
+                        }
                         cached.notes.push(CACHED_FALLBACK_NOTE.to_string());
                         return Ok(cached);
                     }
@@ -542,6 +610,7 @@ mod tests {
         let req = CheckRequest::new(&file);
         let hooks = Hooks {
             on_progress: None,
+            on_note: None,
             is_cancelled: Some(Box::new(|| true)),
         };
         let res = check(req, &hooks).await;
@@ -561,6 +630,7 @@ mod tests {
             on_progress: Some(Box::new(move |phase| {
                 p.lock().unwrap().push(phase);
             })),
+            on_note: None,
             is_cancelled: None,
         };
 
@@ -754,5 +824,50 @@ mod tests {
             .any(|n| n == "initial note from unreadable claim"));
         assert!(res.notes.iter().any(|n| n.starts_with(CACHED_NOTE)));
         assert!(res.notes.iter().any(|n| n == CACHED_FALLBACK_NOTE));
+    }
+
+    #[test]
+    fn plan_providers_with_notes_emits_consent_and_skip_notices() {
+        let dir = std::env::temp_dir().join(format!("pc-notes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.exe");
+        std::fs::write(&file, b"test").unwrap();
+
+        let plan = plan_providers_with_notes(
+            &file,
+            None,
+            Some("https://example.org/app.bundle"),
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.notes, vec!["downloading the bundle from example.org"]);
+
+        let plan = plan_providers_with_notes(
+            &file,
+            None,
+            None,
+            false,
+            true,
+            Some("https://github.com/o/r/releases/download/v1/a.bundle"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.notes.len(), 1);
+        assert!(plan.notes[0].contains("github.com"));
+
+        let plan = plan_providers_with_notes(&file, None, None, false, true, None, None).unwrap();
+        assert_eq!(
+            plan.notes,
+            vec!["web-bundle skipped, the file has no bundle link to try"]
+        );
+
+        let plan =
+            plan_providers_with_notes(&file, None, None, false, true, Some("http://bad"), None)
+                .unwrap();
+        assert_eq!(plan.notes.len(), 1);
+        assert!(plan.notes[0].starts_with("web-bundle skipped, the file's link is unusable:"));
     }
 }
