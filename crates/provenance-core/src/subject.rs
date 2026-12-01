@@ -16,6 +16,7 @@ pub struct Subject {
 
 impl Subject {
     /// Open and hash the file, reading the claim and bundle link.
+    #[cfg(test)]
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         Ok(Self::open_with(path, |_| true)?.expect("callback never stops"))
     }
@@ -55,10 +56,6 @@ impl Subject {
             claim,
             bundle_link,
         }))
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     pub fn digest(&self) -> &str {

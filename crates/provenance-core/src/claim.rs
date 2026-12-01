@@ -55,13 +55,6 @@ pub fn read_bundle_url(image: &[u8]) -> Result<Option<String>, ClaimError> {
     }
 }
 
-/// Like [`read_bundle_url`] but maps the file instead of reading it.
-pub fn read_bundle_url_file(path: &std::path::Path) -> Result<Option<String>, ClaimError> {
-    let map =
-        pelite::FileMap::open(path).map_err(|e| ClaimError(format!("{}: {e}", path.display())))?;
-    read_bundle_url(map.as_ref())
-}
-
 /// The bundle link to try for an in-memory image: the one it embeds, else, for a PE with a repo
 /// claim and a `ProductVersion`, the usual release URL guessed from them.
 pub fn bundle_link(image: &[u8], file_name: Option<&str>) -> Option<String> {
@@ -87,6 +80,13 @@ pub fn bundle_link_file(path: &std::path::Path) -> Option<String> {
     }
     let map = pelite::FileMap::open(path).ok()?;
     bundle_link(map.as_ref(), path.file_name().and_then(|n| n.to_str()))
+}
+
+/// Host of a file's bundle link if it is a valid, public-only `https` URL.
+pub fn bundle_link_host(url: &str) -> Option<String> {
+    crate::web_bundle::WebBundle::from_file_link(url)
+        .ok()
+        .map(|w| w.host().to_string())
 }
 
 /// Like [`read_claim`] but maps the file instead of reading it, so a large exe is not loaded.

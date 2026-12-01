@@ -127,10 +127,6 @@ async fn run() -> Result<u8, String> {
         allow_embedded_root,
         json,
     } = Cli::parse();
-    let token = std::env::var("GH_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty())
-        .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty()));
     let mut request = CheckRequest::new(file);
     request.repo = repo;
     request.bundle = bundle;
@@ -139,7 +135,6 @@ async fn run() -> Result<u8, String> {
     request.web_bundle = web_bundle.then_some(true);
     request.refresh = refresh;
     request.allow_embedded_root = allow_embedded_root;
-    request.github_token = token;
 
     let shown_notes = std::sync::Mutex::new(Vec::new());
     let hooks = Hooks {

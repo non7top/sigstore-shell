@@ -41,6 +41,7 @@ impl BundleFile {
         })
     }
 
+    #[cfg(test)]
     pub fn paths(&self) -> &[PathBuf] {
         &self.paths
     }
@@ -84,7 +85,8 @@ impl Provider for BundleFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{load_embedded_root, verify_digest, verify_file, Options, Report, Status};
+    use crate::verify::verify_digest;
+    use crate::{load_embedded_root, verify_file, Options, Report, Status};
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
     /// A real `cosign sign-blob` bundle (messageSignature) for the SHA256SUMS of release v0.1.0.

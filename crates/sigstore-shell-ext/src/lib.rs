@@ -2,7 +2,6 @@
 //!
 //! Everything except the `windows`-only modules is plain Rust and unit-tested off Windows.
 
-pub mod cache;
 pub mod dlgtemplate;
 pub mod job;
 pub mod links;

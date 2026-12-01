@@ -89,13 +89,10 @@ impl GithubProvider {
         }
     }
 
+    #[cfg(test)]
     pub fn with_retry_delay(mut self, delay: Duration) -> Self {
         self.retry_delay = delay;
         self
-    }
-
-    pub fn authenticated(&self) -> bool {
-        self.token.is_some()
     }
 }
 
