@@ -17,6 +17,12 @@ enum Cli {
         /// owner/repo to ask GitHub about (default: ProvenanceRepo in the file)
         #[arg(long)]
         repo: Option<String>,
+        /// GitHub's numeric id of the repository the certificate must name (renames and transfers keep it; a name can be taken over)
+        #[arg(long, value_name = "ID")]
+        repo_id: Option<String>,
+        /// GitHub's numeric id of the owner (user or organization) the certificate must name
+        #[arg(long, value_name = "ID")]
+        owner_id: Option<String>,
         /// Verify against this bundle file instead of asking GitHub (no network lookup)
         #[arg(long, conflicts_with_all = ["bundle_url", "rekor", "web_bundle"])]
         bundle: Option<PathBuf>,
@@ -121,6 +127,8 @@ async fn run() -> Result<u8, String> {
     let Cli::Verify {
         file,
         repo,
+        repo_id,
+        owner_id,
         bundle,
         bundle_url,
         web_bundle,
@@ -131,6 +139,8 @@ async fn run() -> Result<u8, String> {
     } = Cli::parse();
     let mut request = CheckRequest::new(file);
     request.repo = repo;
+    request.repo_id = repo_id;
+    request.owner_id = owner_id;
     request.bundle = bundle;
     request.bundle_url = bundle_url;
     request.rekor = rekor.then_some(true);
@@ -200,6 +210,8 @@ mod tests {
             trust_root: TrustRootSource::Tuf,
             notes: Vec::new(),
             searched: Vec::new(),
+            expected_repo_id: None,
+            expected_owner_id: None,
         }
     }
 

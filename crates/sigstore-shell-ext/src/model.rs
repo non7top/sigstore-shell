@@ -581,6 +581,8 @@ mod tests {
             trust_root: TrustRootSource::Tuf,
             notes: vec![],
             searched: vec!["github".into()],
+            expected_repo_id: None,
+            expected_owner_id: None,
         }
     }
 
