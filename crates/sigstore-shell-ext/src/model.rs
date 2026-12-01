@@ -362,6 +362,8 @@ fn identity_rows(id: &Identity) -> Vec<(String, String)> {
         }
     };
     add("Owner", &id.owner);
+    add("Repo ID", &id.repo_id);
+    add("Owner ID", &id.owner_id);
     add("Workflow", &id.workflow);
     add("Commit", &id.commit);
     add("Ref", &id.git_ref);
@@ -587,6 +589,8 @@ mod tests {
             identity: Some(Identity {
                 repo: Some("cli/cli".into()),
                 owner: Some("cli".into()),
+                repo_id: Some("212613049".into()),
+                owner_id: Some("59704711".into()),
                 workflow: Some(".github/workflows/deployment.yml".into()),
                 commit: Some("fc4b137c9e0a5d2b7f3e1a8c6d4b2f0e9a7c5d3b".into()),
                 git_ref: Some("refs/heads/trunk".into()),
@@ -787,6 +791,8 @@ mod tests {
         let v = view(&Claim::Repo("cli/cli".into()), &s, false);
         let text = v.details_text();
         assert!(text.contains("Owner:     cli"));
+        assert!(text.contains("Repo ID:   212613049"));
+        assert!(text.contains("Owner ID:  59704711"));
         assert!(text.contains("Workflow:  .github/workflows/deployment.yml"));
         assert!(text.contains("Commit:    fc4b137c9e0a5d2b7f3e1a8c6d4b2f0e9a7c5d3b"));
         assert!(text.contains("Ref:       refs/heads/trunk"));
@@ -1324,6 +1330,8 @@ mod tests {
         r.identity = Some(Identity {
             repo: Some("owner/repo".into()),
             owner: Some("owner".into()),
+            repo_id: None,
+            owner_id: None,
             workflow: None,
             commit: None,
             git_ref: None,

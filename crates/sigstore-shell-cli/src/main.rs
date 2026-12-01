@@ -81,6 +81,8 @@ fn print_text(result: &CheckResult, already_shown: &[String]) {
         let rows = [
             ("repo", &id.repo),
             ("owner", &id.owner),
+            ("repo id", &id.repo_id),
+            ("owner id", &id.owner_id),
             ("workflow", &id.workflow),
             ("ref", &id.git_ref),
             ("commit", &id.commit),
