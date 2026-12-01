@@ -1,14 +1,8 @@
 use crate::links::{
     attestation_url, commit_url, log_entry_url, run_url, short_commit, workflow_url, Link,
 };
-pub use provenance_core::Claim;
 use provenance_core::{verdict_text, Identity, Report, Status};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
-    Hashing { percent: u8 },
-    Lookup,
-}
+pub use provenance_core::{Claim, Phase};
 
 #[derive(Debug, Clone)]
 pub enum State {

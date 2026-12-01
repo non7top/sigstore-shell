@@ -62,6 +62,20 @@ pub fn read_bundle_url_file(path: &std::path::Path) -> Result<Option<String>, Cl
     read_bundle_url(map.as_ref())
 }
 
+/// The bundle link to try for an in-memory image: the one it embeds, else, for a PE with a repo
+/// claim and a `ProductVersion`, the usual release URL guessed from them.
+pub fn bundle_link(image: &[u8], file_name: Option<&str>) -> Option<String> {
+    if let Ok(Some(url)) = read_bundle_url(image) {
+        return Some(url);
+    }
+    if !image.starts_with(b"MZ") {
+        return None;
+    }
+    let repo = pe::read_claim(image).ok()??;
+    let version = pe::read_product_version(image).ok()??;
+    crate::web_bundle::guess_release_bundle_url(&repo, &version, file_name?)
+}
+
 /// The bundle link to try for a file: the one it embeds, else, for a PE with a repo claim and a
 /// `ProductVersion`, the usual release URL guessed from them (see [`guess_release_bundle_url`]).
 pub fn bundle_link_file(path: &std::path::Path) -> Option<String> {
@@ -72,16 +86,7 @@ pub fn bundle_link_file(path: &std::path::Path) -> Option<String> {
         return None;
     }
     let map = pelite::FileMap::open(path).ok()?;
-    let image = map.as_ref();
-    if let Ok(Some(url)) = read_bundle_url(image) {
-        return Some(url);
-    }
-    if !image.starts_with(b"MZ") {
-        return None;
-    }
-    let repo = pe::read_claim(image).ok()??;
-    let version = pe::read_product_version(image).ok()??;
-    crate::web_bundle::guess_release_bundle_url(&repo, &version, path.file_name()?.to_str()?)
+    bundle_link(map.as_ref(), path.file_name().and_then(|n| n.to_str()))
 }
 
 /// Like [`read_claim`] but maps the file instead of reading it, so a large exe is not loaded.
@@ -171,6 +176,26 @@ mod tests {
     fn unknown_magic_has_no_claim() {
         assert_eq!(read_claim(b"hello world").unwrap(), None);
         assert_eq!(read_claim(b"").unwrap(), None);
+    }
+
+    #[test]
+    fn bundle_link_reads_from_bytes() {
+        let url = "https://example.org/custom.bundle";
+        let pe = pe_with_version_strings(&[
+            ("ProvenanceRepo", "o/r"),
+            ("ProductVersion", "1.0.0"),
+            ("ProvenanceBundle", url),
+        ]);
+        assert_eq!(bundle_link(&pe, Some("test.exe")).as_deref(), Some(url));
+
+        let guess_pe =
+            pe_with_version_strings(&[("ProvenanceRepo", "o/r"), ("ProductVersion", "1.0.0")]);
+        assert_eq!(
+            bundle_link(&guess_pe, Some("test.exe")).as_deref(),
+            Some("https://github.com/o/r/releases/download/v1.0.0/test.exe.cosign.bundle")
+        );
+        assert_eq!(bundle_link(&guess_pe, None), None);
+        assert_eq!(bundle_link(b"not an exe", Some("test.exe")), None);
     }
 
     #[test]

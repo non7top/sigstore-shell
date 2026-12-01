@@ -1,19 +1,26 @@
 use crate::cache::Cache;
-use crate::model::{format_epoch, Phase, CACHED_NOTE};
-use provenance_core::{
-    sha256_file_with, verify_digest, verify_digest_keeping_bundle, BundleFile, GithubProvider,
-    Options, Provider, RekorProvider, Report, Status, StoredBundle, TrustRootSource, TrustedRoot,
-    WebBundle,
+use crate::model::Phase;
+pub use provenance_core::{
+    format_epoch, now_secs, remember, CheckError, CheckRequest, Hooks, CACHED_NOTE,
 };
+use provenance_core::{sha256_file_with, Provider, Report, TrustRootSource, TrustedRoot};
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum JobError {
     Cancelled,
     Failed(String),
+}
+
+impl From<CheckError> for JobError {
+    fn from(e: CheckError) -> Self {
+        match e {
+            CheckError::Cancelled => JobError::Cancelled,
+            CheckError::Failed(s) => JobError::Failed(s),
+        }
+    }
 }
 
 pub struct JobInput<'a> {
@@ -39,12 +46,6 @@ pub fn download_hint(path: &Path) -> Option<String> {
     provenance_core::referrer_from_zone_identifier(&text)
 }
 
-pub fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 /// A bundle the user chose is the whole lookup: nothing is sent to GitHub or Rekor. Otherwise the
 /// bundle file beside the file, if there is one, is tried after the GitHub lookup, then the bundle
 /// the file links to (`web_url`, only when the user turned that on), then Rekor.
@@ -54,26 +55,8 @@ pub fn providers_for(
     rekor: bool,
     web_url: Option<&str>,
 ) -> Vec<Box<dyn Provider>> {
-    if let Some(bundle) = bundle {
-        return vec![Box::new(BundleFile::new(bundle))];
-    }
-    let mut providers: Vec<Box<dyn Provider>> = vec![Box::new(GithubProvider::new(None))];
-    if let Some(sidecar) = BundleFile::beside(path) {
-        providers.push(Box::new(sidecar));
-    }
-    if let Some(web) = web_url.and_then(|u| WebBundle::from_file_link(u).ok()) {
-        providers.push(Box::new(web));
-    }
-    if rekor {
-        providers.push(Box::new(RekorProvider::default()));
-    }
-    providers
-}
-
-async fn cancelled(flag: &AtomicBool) {
-    while !flag.load(Ordering::Relaxed) {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    provenance_core::plan_providers(path, bundle, None, rekor, web_url, None)
+        .expect("plan_providers without bundle_url is infallible")
 }
 
 /// Hash, then [`resolve`]. Checks `cancel` between hash chunks.
@@ -86,7 +69,7 @@ pub async fn run<F, Fut>(
     progress: &(dyn Fn(Phase) + Sync),
 ) -> Result<Report, JobError>
 where
-    F: Fn(bool) -> Fut,
+    F: Fn(bool) -> Fut + Sync,
     Fut: Future<Output = Result<(TrustedRoot, TrustRootSource), String>>,
 {
     let total = std::fs::metadata(input.path)
@@ -116,7 +99,7 @@ where
 
 /// A cached bundle is used as fallback only when the live lookup cannot answer.
 /// When offline, it is re-verified (`load_root(true)`). An entry that does not verify is deleted.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::redundant_closure)]
 pub async fn resolve<F, Fut>(
     sha: &str,
     claimed: Option<&str>,
@@ -128,164 +111,35 @@ pub async fn resolve<F, Fut>(
     progress: &(dyn Fn(Phase) + Sync),
 ) -> Result<Report, JobError>
 where
-    F: Fn(bool) -> Fut,
+    F: Fn(bool) -> Fut + Sync,
     Fut: Future<Output = Result<(TrustedRoot, TrustRootSource), String>>,
 {
-    let provider_names: Vec<&str> = providers.iter().map(|p| p.name()).collect();
-
-    progress(Phase::Lookup);
-    let lookup = async {
-        let (root, source) = load_root(false).await?;
-        verify_digest_keeping_bundle(
-            sha,
-            claimed.map(str::to_string),
-            Vec::new(),
-            &Options::default(),
-            providers,
-            &root,
-            source,
-        )
-        .await
+    let hooks = Hooks {
+        on_progress: Some(Box::new(|p| progress(p))),
+        is_cancelled: Some(Box::new(|| cancel.load(Ordering::Relaxed))),
     };
-
-    let live_res = tokio::select! {
-        r = lookup => r,
-        () = cancelled(cancel) => return Err(JobError::Cancelled),
-    };
-
-    match live_res {
-        Ok((report, bundle)) => {
-            if matches!(report.status, Status::Verified | Status::Mismatch) {
-                if let Some(cache) = cache {
-                    remember(cache, &report, bundle.as_ref(), &provider_names);
-                }
-                return Ok(report);
-            }
-            if report.status == Status::NoAttestation {
-                if let Some(cache) = cache {
-                    let _ = cache.remove(sha);
-                }
-                return Ok(report);
-            }
-            if report.status == Status::LookupFailed && !refresh {
-                if let Some(cache) = cache {
-                    if let Some(mut cached) =
-                        from_cache(cache, sha, claimed, &provider_names, &load_root).await
-                    {
-                        cached.rate_limit = report.rate_limit;
-                        cached.notes.extend(report.notes);
-                        cached
-                            .notes
-                            .push(provenance_core::CACHED_FALLBACK_NOTE.to_string());
-                        return Ok(cached);
-                    }
-                }
-            }
-            Ok(report)
-        }
-        Err(e) => {
-            if !refresh {
-                if let Some(cache) = cache {
-                    if let Some(mut cached) =
-                        from_cache(cache, sha, claimed, &provider_names, &load_root).await
-                    {
-                        cached
-                            .notes
-                            .push(provenance_core::CACHED_FALLBACK_NOTE.to_string());
-                        return Ok(cached);
-                    }
-                }
-            }
-            Err(JobError::Failed(e))
-        }
-    }
-}
-
-async fn from_cache<F, Fut>(
-    cache: &Cache,
-    sha: &str,
-    claimed: Option<&str>,
-    providers: &[&str],
-    load_root: &F,
-) -> Option<Report>
-where
-    F: Fn(bool) -> Fut,
-    Fut: Future<Output = Result<(TrustedRoot, TrustRootSource), String>>,
-{
-    let stored = cache.get(sha, claimed, providers, now_secs())?;
-    // Without a usable root the entry cannot be judged, so it is left alone for a later try.
-    let (root, source) = load_root(true).await.ok()?;
-    let from_disk: Vec<Box<dyn Provider>> = vec![Box::new(StoredBundle::new(
-        &stored.provider,
-        stored.bundle,
-        stored.attestation_id,
-    ))];
-    let mut report = verify_digest(
+    provenance_core::check::resolve(
         sha,
-        claimed.map(str::to_string),
+        claimed,
         Vec::new(),
-        &Options::default(),
-        &from_disk,
-        &root,
-        source,
+        None,
+        refresh,
+        cache,
+        providers,
+        &load_root,
+        &hooks,
     )
     .await
-    .ok()?;
-    if matches!(report.status, Status::Verified | Status::Mismatch) {
-        report
-            .notes
-            .push(format!("{CACHED_NOTE}{}.", format_epoch(stored.fetched_at)));
-        Some(report)
-    } else {
-        let _ = cache.remove(sha);
-        None
-    }
-}
-
-/// Only a bundle that just verified is stored; a definite "none" drops what was kept. A cache that
-/// cannot be written only costs a repeat lookup.
-fn remember(
-    cache: &Cache,
-    report: &Report,
-    bundle: Option<&provenance_core::Bundle>,
-    providers: &[&str],
-) {
-    match (report.status, bundle) {
-        // A bundle file stays on disk where the user keeps it, and a web bundle is fetched from the
-        // address the file names on every check; the cache is for what GitHub and Rekor returned.
-        (Status::Verified | Status::Mismatch, _)
-            if matches!(
-                report.provider.as_deref(),
-                Some("bundle-file" | "web-bundle")
-            ) => {}
-        // Only GitHub's answer is scoped to the claimed repo. A mismatch from Rekor may be another
-        // identity's signature on the same bytes, and keeping it would hide a genuine attestation
-        // published later for as long as the entry lives.
-        (Status::Mismatch, _) if report.provider.as_deref() != Some("github") => {}
-        (Status::Verified | Status::Mismatch, Some(bundle)) => {
-            let _ = cache.put(
-                &report.file_sha256,
-                report.queried_repo.as_deref(),
-                report.provider.as_deref().unwrap_or("github"),
-                providers,
-                report.attestation_id,
-                bundle,
-                now_secs(),
-            );
-        }
-        (Status::NoAttestation, _) => {
-            let _ = cache.remove(&report.file_sha256);
-        }
-        _ => {}
-    }
+    .map_err(Into::into)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use provenance_core::{load_embedded_root, Bundle, Fetched, ProviderError};
+    use provenance_core::{load_embedded_root, Bundle, Fetched, ProviderError, Status};
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     const BUNDLE: &str = include_str!(
         "../../provenance-core/tests/fixtures/cli-2.102.0-windows-amd64-zip.bundle.json"
@@ -413,7 +267,7 @@ mod tests {
         load_root: F,
     ) -> Report
     where
-        F: Fn(bool) -> Fut,
+        F: Fn(bool) -> Fut + Sync,
         Fut: Future<Output = Result<(TrustedRoot, TrustRootSource), String>>,
     {
         let cancel = AtomicBool::new(false);
