@@ -35,6 +35,9 @@ pub enum TrustRootSource {
 pub struct Options {
     /// Repo to ask about instead of the one embedded in the file.
     pub repo: Option<String>,
+    /// GitHub's id of the repository the certificate must name; the name alone is not an identity.
+    pub repo_id: Option<String>,
+    pub owner_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +67,11 @@ pub struct Report {
     /// Providers that answered with no attestation, in the order asked.
     #[serde(default)]
     pub searched: Vec<String>,
+    /// The repository id the certificate was required to carry, when one was given.
+    #[serde(default)]
+    pub expected_repo_id: Option<String>,
+    #[serde(default)]
+    pub expected_owner_id: Option<String>,
 }
 
 /// Shown with every result checked against the root compiled into this build.
@@ -183,7 +191,27 @@ impl Report {
     }
 
     pub fn unconstrained(&self) -> bool {
-        self.status == Status::Verified && self.queried_repo.is_none()
+        self.status == Status::Verified
+            && self.queried_repo.is_none()
+            && self.expected_repo_id.is_none()
+            && self.expected_owner_id.is_none()
+    }
+
+    /// What differs when the repository name matched but an id the certificate carries did not.
+    pub fn id_mismatch(&self) -> Option<String> {
+        let id = self.identity.as_ref()?;
+        let check = |what: &str, want: &Option<String>, got: &Option<String>| {
+            let want = want.as_deref()?;
+            match got.as_deref() {
+                Some(got) if got == want => None,
+                Some(got) => Some(format!("its {what} id is {got}, not the expected {want}")),
+                None => Some(format!(
+                    "its certificate carries no {what} id, so the expected {want} cannot be confirmed"
+                )),
+            }
+        };
+        check("repository", &self.expected_repo_id, &id.repo_id)
+            .or_else(|| check("owner", &self.expected_owner_id, &id.owner_id))
     }
 
     pub fn is_cached_fallback(&self) -> bool {
@@ -431,6 +459,8 @@ pub async fn verify_digest_keeping_bundle(
         trust_root: root_source,
         notes,
         searched: Vec::new(),
+        expected_repo_id: options.repo_id.clone(),
+        expected_owner_id: options.owner_id.clone(),
     };
     if root_source == TrustRootSource::Embedded {
         report.notes.push(EMBEDDED_ROOT_NOTE.into());
@@ -504,11 +534,14 @@ pub async fn verify_digest_keeping_bundle(
                     ));
                 }
                 let chosen = {
-                    let repos: Vec<Option<&str>> = verified
+                    let mismatch = |repo: Option<&str>, id: &Identity| {
+                        is_mismatch(repo, expected) || ids_differ(id, options)
+                    };
+                    let repos: Vec<(Option<&str>, &Identity)> = verified
                         .iter()
-                        .map(|(_, id, _)| id.repo.as_deref())
+                        .map(|(_, id, _)| (id.repo.as_deref(), id))
                         .collect();
-                    pick_match(&repos, expected)
+                    pick_match(&repos, |(repo, id)| !mismatch(*repo, id))
                 };
                 if let Some(k) = chosen {
                     let (i, identity, is_prov) = verified.swap_remove(k);
@@ -523,12 +556,14 @@ pub async fn verify_digest_keeping_bundle(
                             rejected[0]
                         ));
                     }
-                    if is_mismatch(identity.repo.as_deref(), expected) && failed {
+                    let mismatched = is_mismatch(identity.repo.as_deref(), expected)
+                        || ids_differ(&identity, options);
+                    if mismatched && failed {
                         report.status = Status::LookupFailed;
                         return Ok((report, None));
                     }
                     report.provider = Some(provider.name().to_string());
-                    report.status = if is_mismatch(identity.repo.as_deref(), expected) {
+                    report.status = if mismatched {
                         Status::Mismatch
                     } else {
                         Status::Verified
@@ -599,12 +634,20 @@ fn is_mismatch(actual: Option<&str>, expected: Option<&str>) -> bool {
     }
 }
 
-/// Which verified bundle to report: the first whose repo is the expected one, else the first.
-fn pick_match(repos: &[Option<&str>], expected: Option<&str>) -> Option<usize> {
-    repos
+/// Whether the certificate lacks an id that was required of it; a certificate without the id never matches.
+fn ids_differ(identity: &Identity, options: &Options) -> bool {
+    let differs = |want: &Option<String>, got: &Option<String>| {
+        want.as_deref().is_some_and(|w| got.as_deref() != Some(w))
+    };
+    differs(&options.repo_id, &identity.repo_id) || differs(&options.owner_id, &identity.owner_id)
+}
+
+/// Which verified bundle to report: the first that matches, else the first.
+fn pick_match<T>(items: &[T], is_match: impl Fn(&T) -> bool) -> Option<usize> {
+    items
         .iter()
-        .position(|repo| !is_mismatch(*repo, expected))
-        .or_else(|| (!repos.is_empty()).then_some(0))
+        .position(is_match)
+        .or_else(|| (!items.is_empty()).then_some(0))
 }
 
 /// The headline for a verified, mismatched or empty result, shared by the CLI and the tab.
@@ -638,6 +681,14 @@ pub fn verdict_text(report: &Report, claimed: Option<&str>) -> Option<String> {
         Status::Mismatch => {
             let claimed = claimed.or(report.queried_repo.as_deref()).unwrap_or("?");
             Some(match repo {
+                Some(repo) if report.id_mismatch().is_some() && report.queried_repo.as_deref().is_none_or(|q| same_repo(repo, q)) => {
+                    let why = report.id_mismatch().unwrap_or_default();
+                    if report.queried_repo.is_some() {
+                        format!("Mismatch: this file is unchanged since it was built, and it was built by a repository named {repo}, but {why}. The name matches; the repository behind it is not the one expected.")
+                    } else {
+                        format!("Mismatch: this file is unchanged since it was built, and it was built by {repo}, but {why}.")
+                    }
+                }
                 Some(repo) => format!(
                     "Mismatch: this file is unchanged since it was built, but it was built by {repo}, not {claimed}."
                 ),
@@ -749,6 +800,144 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    async fn run_expecting(claim: Option<&str>, options: Options) -> Report {
+        let root = TrustedRoot::from_json(SIGSTORE_PRODUCTION_TRUSTED_ROOT).unwrap();
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(Mock::Bundle)];
+        verify_digest(
+            DIGEST,
+            claim.map(str::to_string),
+            vec![],
+            &options,
+            &providers,
+            &root,
+            TrustRootSource::Embedded,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn report_for_test() -> Report {
+        Report {
+            status: Status::Mismatch,
+            file_sha256: DIGEST.into(),
+            claimed_repo: None,
+            queried_repo: None,
+            provider: None,
+            identity: None,
+            is_provenance: true,
+            claim_conflict: false,
+            attestation_id: None,
+            log_index: None,
+            rate_limit: None,
+            trust_root: TrustRootSource::Embedded,
+            notes: vec![],
+            searched: vec![],
+            expected_repo_id: None,
+            expected_owner_id: None,
+        }
+    }
+
+    fn pinned(repo_id: Option<&str>, owner_id: Option<&str>) -> Options {
+        Options {
+            repo_id: repo_id.map(str::to_string),
+            owner_id: owner_id.map(str::to_string),
+            ..Options::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pinned_repository_and_owner_id_that_the_certificate_carries_verify() {
+        let r = run_expecting(Some("cli/cli"), pinned(Some("212613049"), Some("59704711"))).await;
+        assert_eq!(r.status, Status::Verified);
+        assert_eq!(r.id_mismatch(), None);
+        assert!(!r.unconstrained());
+        assert_eq!(r.judge().exit_code, EXIT_VERIFIED);
+    }
+
+    #[tokio::test]
+    async fn another_repository_id_behind_the_same_name_is_a_mismatch_that_says_so() {
+        let r = run_expecting(Some("cli/cli"), pinned(Some("999"), None)).await;
+        assert_eq!(r.status, Status::Mismatch);
+        let j = r.judge();
+        assert_eq!(j.exit_code, EXIT_MISMATCH);
+        assert_eq!(j.outcome, Outcome::Bad);
+        assert!(
+            j.headline.contains("built by a repository named cli/cli")
+                && j.headline
+                    .contains("its repository id is 212613049, not the expected 999"),
+            "{}",
+            j.headline
+        );
+        let r = run_expecting(Some("cli/cli"), pinned(None, Some("1"))).await;
+        assert_eq!(r.status, Status::Mismatch);
+        assert!(r
+            .judge()
+            .headline
+            .contains("its owner id is 59704711, not the expected 1"));
+    }
+
+    #[tokio::test]
+    async fn an_id_alone_is_an_expectation_and_a_wrong_one_is_a_mismatch() {
+        let ok = run_expecting(None, pinned(Some("212613049"), None)).await;
+        assert_eq!(ok.status, Status::Verified);
+        assert!(
+            !ok.unconstrained(),
+            "an id was expected, so it was compared"
+        );
+        assert_eq!(ok.judge().exit_code, EXIT_VERIFIED);
+        let bad = run_expecting(None, pinned(Some("7"), None)).await;
+        assert_eq!(bad.status, Status::Mismatch);
+        assert_eq!(bad.judge().exit_code, EXIT_MISMATCH);
+        assert_eq!(
+            bad.judge().headline,
+            "Mismatch: this file is unchanged since it was built, and it was built by cli/cli, but its repository id is 212613049, not the expected 7."
+        );
+        let none = run_expecting(None, Options::default()).await;
+        assert!(none.unconstrained());
+    }
+
+    #[test]
+    fn a_certificate_without_the_pinned_id_never_matches_it() {
+        let opts = pinned(Some("1"), None);
+        assert!(ids_differ(&Identity::default(), &opts));
+        let id = Identity {
+            repo_id: Some("1".into()),
+            ..Identity::default()
+        };
+        assert!(!ids_differ(&id, &opts));
+        assert!(!ids_differ(&Identity::default(), &Options::default()));
+        let no_id_report = Report {
+            expected_repo_id: Some("1".into()),
+            identity: Some(Identity::default()),
+            ..report_for_test()
+        };
+        assert!(no_id_report
+            .id_mismatch()
+            .unwrap()
+            .contains("carries no repository id"));
+    }
+
+    #[test]
+    fn the_first_bundle_with_the_right_ids_is_chosen() {
+        let a = Identity {
+            repo: Some("o/r".into()),
+            repo_id: Some("1".into()),
+            ..Identity::default()
+        };
+        let b = Identity {
+            repo: Some("o/r".into()),
+            repo_id: Some("2".into()),
+            ..Identity::default()
+        };
+        let opts = pinned(Some("2"), None);
+        let items = [&a, &b];
+        assert_eq!(
+            pick_match(&items, |id| !is_mismatch(id.repo.as_deref(), Some("o/r"))
+                && !ids_differ(id, &opts)),
+            Some(1)
+        );
     }
 
     fn with_payload(bundle: &Bundle, payload: &[u8]) -> Bundle {
@@ -919,21 +1108,37 @@ mod tests {
     fn a_matching_repo_is_chosen_over_an_earlier_foreign_one() {
         let want = Some("non7top/sigstore-shell");
         assert_eq!(
-            pick_match(&[Some("evil/fork"), Some("non7top/sigstore-shell")], want),
+            pick_match(&[Some("evil/fork"), Some("non7top/sigstore-shell")], |r| {
+                !is_mismatch(*r, want)
+            }),
             Some(1)
         );
         assert_eq!(
-            pick_match(&[None, Some("Non7top/Sigstore-Shell")], want),
+            pick_match(&[None, Some("Non7top/Sigstore-Shell")], |r| !is_mismatch(
+                *r, want
+            )),
             Some(1)
         );
-        assert_eq!(pick_match(&[Some("a/b"), Some("c/d")], want), Some(0));
-        assert_eq!(pick_match(&[None], want), Some(0));
-        assert_eq!(pick_match(&[], want), None);
+        assert_eq!(
+            pick_match(&[Some("a/b"), Some("c/d")], |r| !is_mismatch(*r, want)),
+            Some(0)
+        );
+        assert_eq!(
+            pick_match(&[None], |r: &Option<&str>| !is_mismatch(*r, want)),
+            Some(0)
+        );
+        assert_eq!(
+            pick_match(&[], |r: &Option<&str>| !is_mismatch(*r, want)),
+            None
+        );
     }
 
     #[test]
     fn with_nothing_expected_the_first_verified_bundle_is_reported() {
-        assert_eq!(pick_match(&[Some("a/b"), Some("c/d")], None), Some(0));
+        assert_eq!(
+            pick_match(&[Some("a/b"), Some("c/d")], |r| !is_mismatch(*r, None)),
+            Some(0)
+        );
         assert!(!is_mismatch(None, None));
         assert!(!is_mismatch(Some("a/b"), None));
         assert!(is_mismatch(None, Some("a/b")));
@@ -1112,6 +1317,8 @@ mod tests {
 
         let github = Report {
             searched: vec!["github".into(), "rekor-v1".into()],
+            expected_repo_id: None,
+            expected_owner_id: None,
             ..r
         };
         let text = verdict_text(&github, None).unwrap();
@@ -1138,6 +1345,8 @@ mod tests {
             trust_root: TrustRootSource::Embedded,
             notes: vec![],
             searched: vec![],
+            expected_repo_id: None,
+            expected_owner_id: None,
         }
     }
 
@@ -1257,6 +1466,8 @@ mod tests {
             trust_root: TrustRootSource::Embedded,
             notes: vec![],
             searched: vec![],
+            expected_repo_id: None,
+            expected_owner_id: None,
         };
         assert!(verdict_text(&r, None).is_none());
     }
@@ -1311,6 +1522,7 @@ mod tests {
             vec![],
             &Options {
                 repo: Some("attacker/repo".into()),
+                ..Options::default()
             },
             &providers,
             &root,
@@ -1327,6 +1539,7 @@ mod tests {
             vec![],
             &Options {
                 repo: Some("VICTIM/REPO".into()),
+                ..Options::default()
             },
             &providers,
             &root,
@@ -1342,6 +1555,7 @@ mod tests {
             vec![],
             &Options {
                 repo: Some("attacker/repo".into()),
+                ..Options::default()
             },
             &providers,
             &root,
@@ -1414,6 +1628,8 @@ mod tests {
                             trust_root: TrustRootSource::Tuf,
                             notes: vec![],
                             searched: vec![],
+                            expected_repo_id: None,
+                            expected_owner_id: None,
                         };
                         let j = rep.judge_in(&jiff::tz::TimeZone::UTC);
                         assert!(!j.headline.is_empty());
@@ -1475,6 +1691,8 @@ mod tests {
             trust_root: TrustRootSource::Tuf,
             notes: vec![CACHED_FALLBACK_NOTE.to_string()],
             searched: vec!["github".into()],
+            expected_repo_id: None,
+            expected_owner_id: None,
         };
         let cached_j = cached_rep.judge_in(&jiff::tz::TimeZone::UTC);
         assert_eq!(cached_j.exit_code, EXIT_CACHED_FALLBACK);

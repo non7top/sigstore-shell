@@ -45,6 +45,9 @@ pub enum Phase {
 pub struct CheckRequest {
     pub path: PathBuf,
     pub repo: Option<String>,
+    /// GitHub's id of the repository the certificate must name; the name alone is not an identity.
+    pub repo_id: Option<String>,
+    pub owner_id: Option<String>,
     pub bundle: Option<PathBuf>,
     pub bundle_url: Option<String>,
     pub rekor: Option<bool>,
@@ -60,6 +63,8 @@ impl CheckRequest {
         Self {
             path: path.into(),
             repo: None,
+            repo_id: None,
+            owner_id: None,
             bundle: None,
             bundle_url: None,
             rekor: None,
@@ -198,6 +203,11 @@ fn resolve_github_token(explicit: Option<String>) -> Option<String> {
     )
 }
 
+/// GitHub's repository and owner ids are plain integers.
+fn valid_id(id: &str) -> bool {
+    (1..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Remove any cached attestation entry for `sha` from the user's cache directory.
 pub fn clear_cached_result(sha: &str) -> bool {
     Cache::user().is_some_and(|c| c.remove(sha).is_ok())
@@ -229,6 +239,17 @@ where
     F: Fn(bool) -> Fut + Sync,
     Fut: Future<Output = Result<(TrustedRoot, TrustRootSource), String>>,
 {
+    for (what, id) in [
+        ("repository", &request.repo_id),
+        ("owner", &request.owner_id),
+    ] {
+        if let Some(id) = id.as_deref().filter(|id| !valid_id(id)) {
+            return Err(CheckError::Failed(format!(
+                "the expected {what} id must be 1 to 20 digits, got '{id}'"
+            )));
+        }
+    }
+
     let total = std::fs::metadata(&request.path)
         .map_err(|e| CheckError::Failed(format!("{}: {e}", request.path.display())))?
         .len()
@@ -283,6 +304,11 @@ where
     }
 
     let cache = request.cache_dir.map(Cache::new).or_else(Cache::user);
+    let expect = Options {
+        repo: request.repo.clone(),
+        repo_id: request.repo_id.clone(),
+        owner_id: request.owner_id.clone(),
+    };
 
     let mut notes = plan_notes;
     let claimed_repo = match subject.claim() {
@@ -304,7 +330,7 @@ where
         subject.digest(),
         claimed_repo.as_deref(),
         notes,
-        request.repo.as_deref(),
+        &expect,
         request.refresh,
         cache.as_ref(),
         providers,
@@ -340,7 +366,7 @@ pub async fn resolve<F, Fut>(
     sha: &str,
     claimed: Option<&str>,
     initial_notes: Vec<String>,
-    repo_override: Option<&str>,
+    expect: &Options,
     refresh: bool,
     cache: Option<&Cache>,
     providers: &[Box<dyn Provider>],
@@ -363,9 +389,7 @@ where
             sha,
             claimed.map(str::to_string),
             initial_notes.clone(),
-            &Options {
-                repo: repo_override.map(str::to_string),
-            },
+            expect,
             providers,
             &root,
             source,
@@ -399,7 +423,7 @@ where
                         sha,
                         claimed,
                         &initial_notes,
-                        repo_override,
+                        expect,
                         &provider_names,
                         load_root,
                     )
@@ -426,7 +450,7 @@ where
                         sha,
                         claimed,
                         &initial_notes,
-                        repo_override,
+                        expect,
                         &provider_names,
                         load_root,
                     )
@@ -448,7 +472,7 @@ async fn from_cache<F, Fut>(
     sha: &str,
     claimed: Option<&str>,
     initial_notes: &[String],
-    repo_override: Option<&str>,
+    expect: &Options,
     providers: &[&str],
     load_root: &F,
 ) -> Option<Report>
@@ -456,7 +480,7 @@ where
     F: Fn(bool) -> Fut + Sync,
     Fut: Future<Output = Result<(TrustedRoot, TrustRootSource), String>>,
 {
-    let queried_repo = repo_override.or(claimed);
+    let queried_repo = expect.repo.as_deref().or(claimed);
     let stored = cache.get(sha, queried_repo, providers, now_secs())?;
     let (root, source) = load_root(true).await.ok()?;
     let from_disk: Vec<Box<dyn Provider>> = vec![Box::new(StoredBundle::new(
@@ -468,9 +492,7 @@ where
         sha,
         claimed.map(str::to_string),
         initial_notes.to_vec(),
-        &Options {
-            repo: repo_override.map(str::to_string),
-        },
+        expect,
         &from_disk,
         &root,
         source,
@@ -706,6 +728,8 @@ mod tests {
             trust_root: TrustRootSource::Embedded,
             notes: vec![],
             searched: vec![],
+            expected_repo_id: None,
+            expected_owner_id: None,
         };
 
         // 1. bundle-file is never cached
@@ -779,6 +803,8 @@ mod tests {
             trust_root: TrustRootSource::Embedded,
             notes: vec![],
             searched: vec![],
+            expected_repo_id: None,
+            expected_owner_id: None,
         };
         remember(&cache, &report, Some(&bundle), &["github"]);
 
@@ -788,7 +814,10 @@ mod tests {
             SHA,
             Some("cli/cli"),
             Vec::new(),
-            Some("evil/repo"),
+            &Options {
+                repo: Some("evil/repo".into()),
+                ..Options::default()
+            },
             false,
             Some(&cache),
             &providers,
@@ -827,6 +856,8 @@ mod tests {
             trust_root: TrustRootSource::Embedded,
             notes: vec![],
             searched: vec![],
+            expected_repo_id: None,
+            expected_owner_id: None,
         };
         remember(&cache, &report, Some(&bundle), &["github"]);
 
@@ -836,7 +867,10 @@ mod tests {
             SHA,
             Some("other/repo"),
             vec!["initial note from unreadable claim".into()],
-            Some("cli/cli"),
+            &Options {
+                repo: Some("cli/cli".into()),
+                ..Options::default()
+            },
             false,
             Some(&cache),
             &providers,
@@ -1023,7 +1057,7 @@ mod tests {
             sha,
             claimed,
             Vec::new(),
-            None,
+            &Options::default(),
             refresh,
             Some(cache),
             providers,
@@ -1384,7 +1418,7 @@ mod tests {
             SHA,
             Some("cli/cli"),
             Vec::new(),
-            None,
+            &Options::default(),
             false,
             Some(&cache),
             &providers,
@@ -1704,5 +1738,76 @@ mod tests {
             None
         );
         assert_eq!(pick_token(None, None, None), None);
+    }
+
+    #[tokio::test]
+    async fn an_expected_id_that_is_not_plain_digits_is_refused_before_anything_runs() {
+        for (repo_id, owner_id, what) in [
+            (Some("12x"), None, "repository"),
+            (Some(""), None, "repository"),
+            (Some("123456789012345678901"), None, "repository"),
+            (None, Some("-1"), "owner"),
+            (None, Some("1 2"), "owner"),
+        ] {
+            let mut req = CheckRequest::new("this-path-does-not-exist-pin");
+            req.repo_id = repo_id.map(str::to_string);
+            req.owner_id = owner_id.map(str::to_string);
+            let err = check_with(req, &Hooks::default(), embedded_root, Some(&[]))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, CheckError::Failed(m) if m.starts_with(&format!("the expected {what} id must be 1 to 20 digits"))),
+                "{repo_id:?} {owner_id:?}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pinned_id_also_applies_to_an_answer_served_from_the_cache() {
+        let dir = tmp_dir("pin-cached");
+        let cache = Cache::new(dir.join("cache"));
+        seed(&cache, SHA, Some("cli/cli"), now_secs());
+        let failing: Vec<Box<dyn Provider>> = vec![Box::new(FailsWithRateLimit(0))];
+        let expect = |repo_id: &str| Options {
+            repo: Some("cli/cli".into()),
+            repo_id: Some(repo_id.into()),
+            ..Options::default()
+        };
+        let right = resolve(
+            SHA,
+            Some("cli/cli"),
+            Vec::new(),
+            &expect("212613049"),
+            false,
+            Some(&cache),
+            &failing,
+            &|_| async { crate::load_embedded_root() },
+            &Hooks::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(right.status, Status::Verified);
+        assert!(right.is_cached_fallback());
+
+        let wrong = resolve(
+            SHA,
+            Some("cli/cli"),
+            Vec::new(),
+            &expect("999"),
+            false,
+            Some(&cache),
+            &failing,
+            &|_| async { crate::load_embedded_root() },
+            &Hooks::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wrong.status, Status::Mismatch);
+        assert!(wrong.is_cached_fallback());
+        assert!(wrong
+            .judge()
+            .headline
+            .contains("its repository id is 212613049, not the expected 999"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
