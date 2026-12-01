@@ -1,8 +1,6 @@
-use crate::cache::Cache;
-use crate::job::{self, JobError, JobInput};
 use crate::model::{Event, Phase};
 use crate::page::Mailbox;
-use provenance_core::{load_trusted_root, load_trusted_root_offline};
+use provenance_core::{check, CheckError, CheckRequest, Hooks};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -18,10 +16,9 @@ use windows::Win32::System::Threading::{CreateThread, THREAD_CREATION_FLAGS};
 pub struct JobCtx {
     pub job: u64,
     pub path: PathBuf,
-    pub claimed_repo: Option<String>,
     pub rekor: bool,
-    /// The bundle link embedded in the file, set only when the user turned the web bundle on.
-    pub web_bundle_url: Option<String>,
+    /// Whether the user enabled web-bundle lookup in settings.
+    pub web_bundle: bool,
     /// A bundle file to verify against instead of asking GitHub.
     pub bundle: Option<PathBuf>,
     /// Skip the cache and ask GitHub now.
@@ -35,14 +32,7 @@ fn run_job(ctx: &JobCtx) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|e| JobError::Failed(format!("could not start the network runtime: {e}")))?;
-        let providers = job::providers_for(
-            &ctx.path,
-            ctx.bundle.as_deref(),
-            ctx.rekor,
-            ctx.web_bundle_url.as_deref(),
-        );
-        let cache = Cache::user();
+            .map_err(|e| CheckError::Failed(format!("could not start the network runtime: {e}")))?;
         let last = AtomicU8::new(u8::MAX);
         let progress = |phase: Phase| {
             if let Phase::Hashing { percent } = phase {
@@ -55,36 +45,28 @@ fn run_job(ctx: &JobCtx) {
                 phase,
             });
         };
-        let input = JobInput {
-            path: &ctx.path,
-            claimed_repo: ctx.claimed_repo.clone(),
-            refresh: ctx.refresh,
+        let mut request = CheckRequest::new(&ctx.path);
+        request.bundle = ctx.bundle.clone();
+        request.rekor = Some(ctx.rekor);
+        request.web_bundle = Some(ctx.web_bundle);
+        request.refresh = ctx.refresh;
+        let hooks = Hooks {
+            on_progress: Some(Box::new(progress)),
+            on_note: None,
+            is_cancelled: Some(Box::new(|| ctx.cancel.load(Ordering::Relaxed))),
         };
-        runtime.block_on(job::run(
-            &input,
-            cache.as_ref(),
-            &providers,
-            |offline| async move {
-                if offline {
-                    load_trusted_root_offline().await
-                } else {
-                    load_trusted_root().await
-                }
-            },
-            &ctx.cancel,
-            &progress,
-        ))
+        runtime.block_on(check(request, &hooks))
     })();
     match outcome {
         // The page already moved on when the user cancelled.
-        Err(JobError::Cancelled) => {}
-        Err(JobError::Failed(e)) => ctx.mailbox.post(Event::Finished {
+        Err(CheckError::Cancelled) => {}
+        Err(CheckError::Failed(e)) => ctx.mailbox.post(Event::Finished {
             job: ctx.job,
             result: Err(e),
         }),
-        Ok(report) => ctx.mailbox.post(Event::Finished {
+        Ok(res) => ctx.mailbox.post(Event::Finished {
             job: ctx.job,
-            result: Ok(Box::new(report)),
+            result: Ok(Box::new(res.report)),
         }),
     }
 }

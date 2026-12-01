@@ -1406,5 +1406,19 @@ mod tests {
             false,
         );
         assert_eq!(cached_view.outcome, Outcome::Warn);
+
+        let mut noted_rep = report(Status::NoAttestation);
+        noted_rep.notes = vec![
+            "embedded claim 'bad' is not an owner/repo; ignoring it".into(),
+            "web-bundle skipped, the file has no bundle link to try".into(),
+        ];
+        let noted_view = view(&Claim::Absent, &State::Done(Box::new(noted_rep)), true);
+        assert_eq!(
+            noted_view.notes,
+            vec![
+                "embedded claim 'bad' is not an owner/repo; ignoring it",
+                "web-bundle skipped, the file has no bundle link to try",
+            ]
+        );
     }
 }

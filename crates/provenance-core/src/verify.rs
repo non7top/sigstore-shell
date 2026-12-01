@@ -85,34 +85,42 @@ impl From<bool> for RootPolicy {
     }
 }
 
+pub async fn load_root(
+    offline: bool,
+    policy: RootPolicy,
+) -> Result<(TrustedRoot, TrustRootSource), String> {
+    let res = if offline {
+        TrustedRoot::from_tuf(TufConfig::production().offline()).await
+    } else {
+        TrustedRoot::production().await
+    };
+    match res {
+        Ok(root) => Ok((root, TrustRootSource::Tuf)),
+        Err(_) if policy == RootPolicy::TufOrEmbedded => load_embedded_root(),
+        Err(e) => Err(format!("could not establish the Sigstore trust root: {e}")),
+    }
+}
+
 pub async fn load_trusted_root() -> Result<(TrustedRoot, TrustRootSource), String> {
-    load_trusted_root_with_policy(RootPolicy::Tuf).await
+    load_root(false, RootPolicy::Tuf).await
 }
 
 pub async fn load_trusted_root_with_policy(
     policy: RootPolicy,
 ) -> Result<(TrustedRoot, TrustRootSource), String> {
-    match TrustedRoot::production().await {
-        Ok(root) => Ok((root, TrustRootSource::Tuf)),
-        Err(_) if policy == RootPolicy::TufOrEmbedded => load_embedded_root(),
-        Err(e) => Err(format!("could not establish the Sigstore trust root: {e}")),
-    }
+    load_root(false, policy).await
 }
 
 /// For re-checking a stored bundle with no network: the TUF cache from an earlier online run, which
 /// sigstore-tuf re-verifies from the compiled-in TUF root on every load.
 pub async fn load_trusted_root_offline() -> Result<(TrustedRoot, TrustRootSource), String> {
-    load_trusted_root_offline_with_policy(RootPolicy::Tuf).await
+    load_root(true, RootPolicy::Tuf).await
 }
 
 pub async fn load_trusted_root_offline_with_policy(
     policy: RootPolicy,
 ) -> Result<(TrustedRoot, TrustRootSource), String> {
-    match TrustedRoot::from_tuf(TufConfig::production().offline()).await {
-        Ok(root) => Ok((root, TrustRootSource::Tuf)),
-        Err(_) if policy == RootPolicy::TufOrEmbedded => load_embedded_root(),
-        Err(e) => Err(format!("could not establish the Sigstore trust root: {e}")),
-    }
+    load_root(true, policy).await
 }
 
 pub fn load_embedded_root() -> Result<(TrustedRoot, TrustRootSource), String> {

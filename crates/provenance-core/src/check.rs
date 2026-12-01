@@ -5,10 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::cache::Cache;
 use crate::claim::Claim;
 use crate::settings::Settings;
-use crate::verify::{
-    load_trusted_root_offline_with_policy, load_trusted_root_with_policy, verify_digest,
-    verify_digest_keeping_bundle, CACHED_FALLBACK_NOTE,
-};
+use crate::verify::{load_root, verify_digest, verify_digest_keeping_bundle, CACHED_FALLBACK_NOTE};
 use crate::{
     Bundle, BundleFile, GithubProvider, Judgement, Options, Provider, RekorProvider, Report,
     RootPolicy, Status, StoredBundle, Subject, TrustRootSource, TrustedRoot, WebBundle,
@@ -184,13 +181,7 @@ pub async fn check(request: CheckRequest, hooks: &Hooks<'_>) -> Result<CheckResu
     check_with(
         request,
         hooks,
-        move |offline| async move {
-            if offline {
-                load_trusted_root_offline_with_policy(RootPolicy::from(allow_embedded)).await
-            } else {
-                load_trusted_root_with_policy(RootPolicy::from(allow_embedded)).await
-            }
-        },
+        move |offline| async move { load_root(offline, RootPolicy::from(allow_embedded)).await },
         None,
     )
     .await
@@ -869,5 +860,557 @@ mod tests {
                 .unwrap();
         assert_eq!(plan.notes.len(), 1);
         assert!(plan.notes[0].starts_with("web-bundle skipped, the file's link is unusable:"));
+    }
+
+    const OTHER: &str = "00000000000000000000000000000000000000000000000000000000000000aa";
+
+    struct Counting {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        answer: fn() -> Result<Fetched, ProviderError>,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for Counting {
+        fn name(&self) -> &'static str {
+            "github"
+        }
+        async fn fetch(&self, _: &str, _: Option<&str>) -> Result<Fetched, ProviderError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (self.answer)()
+        }
+    }
+
+    fn serves_the_bundle() -> Result<Fetched, ProviderError> {
+        Ok(Fetched {
+            bundles: vec![Bundle::from_json(BUNDLE).unwrap()],
+            attestation_ids: vec![Some(53_806_567)],
+            ..Fetched::default()
+        })
+    }
+
+    fn serves_nothing() -> Result<Fetched, ProviderError> {
+        Ok(Fetched::default())
+    }
+
+    fn counting(
+        answer: fn() -> Result<Fetched, ProviderError>,
+    ) -> (Vec<Box<dyn Provider>>, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(Counting {
+            calls: calls.clone(),
+            answer,
+        })];
+        (providers, calls)
+    }
+
+    struct Panics;
+
+    #[async_trait::async_trait]
+    impl Provider for Panics {
+        fn name(&self) -> &'static str {
+            "github"
+        }
+        async fn fetch(&self, _: &str, _: Option<&str>) -> Result<Fetched, ProviderError> {
+            panic!("a cache hit must not ask a provider");
+        }
+    }
+
+    struct Hang;
+
+    #[async_trait::async_trait]
+    impl Provider for Hang {
+        fn name(&self) -> &'static str {
+            "hang"
+        }
+        async fn fetch(&self, _: &str, _: Option<&str>) -> Result<Fetched, ProviderError> {
+            std::future::pending().await
+        }
+    }
+
+    struct FailsWithRateLimit(u64);
+
+    #[async_trait::async_trait]
+    impl Provider for FailsWithRateLimit {
+        fn name(&self) -> &'static str {
+            "github"
+        }
+        async fn fetch(&self, _: &str, _: Option<&str>) -> Result<Fetched, ProviderError> {
+            Err(ProviderError::Failed {
+                message: "rate limit exceeded".into(),
+                rate_limit: Some(crate::RateLimit {
+                    limit: Some(60),
+                    remaining: Some(self.0),
+                    reset_epoch: Some(1700000000),
+                    resource: None,
+                }),
+            })
+        }
+    }
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pc-check-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn embedded_root(_offline: bool) -> Result<(TrustedRoot, TrustRootSource), String> {
+        crate::load_embedded_root()
+    }
+
+    async fn offline_only_root(offline: bool) -> Result<(TrustedRoot, TrustRootSource), String> {
+        if !offline {
+            return Err("offline: no online root".to_string());
+        }
+        crate::load_embedded_root()
+    }
+
+    async fn resolve_default<F, Fut>(
+        sha: &str,
+        claimed: Option<&str>,
+        refresh: bool,
+        cache: &Cache,
+        providers: &[Box<dyn Provider>],
+        load_root: F,
+    ) -> Report
+    where
+        F: Fn(bool) -> Fut + Sync,
+        Fut: Future<Output = Result<(TrustedRoot, TrustRootSource), String>>,
+    {
+        resolve(
+            sha,
+            claimed,
+            Vec::new(),
+            None,
+            refresh,
+            Some(cache),
+            providers,
+            &load_root,
+            &Hooks::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn seed(cache: &Cache, sha: &str, repo: Option<&str>, fetched_at: u64) {
+        let bundle = Bundle::from_json(BUNDLE).unwrap();
+        cache
+            .put(
+                sha,
+                repo,
+                "github",
+                &["github"],
+                Some(53_806_567),
+                &bundle,
+                fetched_at,
+            )
+            .unwrap();
+    }
+
+    fn edit_entry(dir: &Path, sha: &str, edit: impl FnOnce(&mut serde_json::Value)) {
+        let path = dir.join(format!("{sha}.json"));
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        edit(&mut v);
+        std::fs::write(path, v.to_string()).unwrap();
+    }
+
+    fn flip(v: &mut serde_json::Value, pointer: &str) {
+        let text = v.pointer(pointer).unwrap().as_str().unwrap().to_string();
+        let mid = text.len() / 2;
+        let replacement = if text.as_bytes()[mid] == b'A' {
+            "B"
+        } else {
+            "A"
+        };
+        let tampered = format!("{}{replacement}{}", &text[..mid], &text[mid + 1..]);
+        *v.pointer_mut(pointer).unwrap() = tampered.into();
+    }
+
+    #[tokio::test]
+    async fn verified_lookup_stores_bundle_and_next_failure_uses_cache() {
+        let dir = tmp_dir("hit");
+        let cache_dir = dir.join("cache");
+        let cache = Cache::new(cache_dir.clone());
+        let (providers, calls) = counting(serves_the_bundle);
+
+        let first = resolve_default(
+            SHA,
+            Some("cli/cli"),
+            false,
+            &cache,
+            &providers,
+            embedded_root,
+        )
+        .await;
+        assert_eq!(first.status, Status::Verified);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!first.notes.iter().any(|n| n.starts_with(CACHED_NOTE)));
+        assert!(cache_dir.join(format!("{SHA}.json")).exists());
+
+        let failing: Vec<Box<dyn Provider>> = vec![Box::new(FailsWithRateLimit(0))];
+        let second =
+            resolve_default(SHA, Some("cli/cli"), false, &cache, &failing, embedded_root).await;
+        assert_eq!(second.status, Status::Verified);
+        assert!(second.is_cached_fallback());
+        assert_eq!(second.identity.unwrap().repo.as_deref(), Some("cli/cli"));
+        assert_eq!(second.attestation_id, Some(53_806_567));
+        assert_eq!(second.log_index, Some(3_010_358_693));
+        assert_eq!(second.provider.as_deref(), Some("github"));
+        assert_eq!(
+            second.rate_limit.as_ref().and_then(|rl| rl.remaining),
+            Some(0)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cache_hit_verifies_old_bundle_offline() {
+        let dir = tmp_dir("offline");
+        let cache = Cache::new(dir.join("cache"));
+        seed(&cache, SHA, Some("cli/cli"), now_secs());
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(Panics)];
+        let r = resolve_default(
+            SHA,
+            Some("cli/cli"),
+            false,
+            &cache,
+            &providers,
+            offline_only_root,
+        )
+        .await;
+        assert_eq!(r.status, Status::Verified);
+        assert!(r.is_cached_fallback());
+        assert_eq!(
+            r.identity.unwrap().commit.as_deref(),
+            Some("fc4b137cdef0a6bd28fd461b7cf9c84a5812a8cd")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_bundle_whose_cert_names_another_repo_is_mismatch() {
+        let dir = tmp_dir("mismatch");
+        let cache_dir = dir.join("cache");
+        let cache = Cache::new(cache_dir.clone());
+        seed(&cache, SHA, Some("evil/repo"), now_secs());
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(Panics)];
+        let r = resolve_default(
+            SHA,
+            Some("evil/repo"),
+            false,
+            &cache,
+            &providers,
+            offline_only_root,
+        )
+        .await;
+        assert_eq!(r.status, Status::Mismatch);
+        assert!(r.is_cached_fallback());
+        assert_eq!(r.identity.unwrap().repo.as_deref(), Some("cli/cli"));
+        assert!(cache_dir.join(format!("{SHA}.json")).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    async fn assert_forgery_dropped(name: &str, edit: impl FnOnce(&mut serde_json::Value)) {
+        let dir = tmp_dir(name);
+        let cache_dir = dir.join("cache");
+        let cache = Cache::new(cache_dir.clone());
+        seed(&cache, SHA, Some("cli/cli"), now_secs());
+        edit_entry(&cache_dir, SHA, edit);
+        let (providers, calls) = counting(serves_nothing);
+        let r = resolve_default(
+            SHA,
+            Some("cli/cli"),
+            false,
+            &cache,
+            &providers,
+            embedded_root,
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            Status::NoAttestation,
+            "{name}: not served from disk"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{name}: went online"
+        );
+        assert!(
+            !cache_dir.join(format!("{SHA}.json")).exists(),
+            "{name}: deleted"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn forged_cache_entries_are_ignored_deleted_and_looked_up_online() {
+        assert_forgery_dropped("cert", |v| {
+            flip(v, "/bundle/verificationMaterial/certificate/rawBytes")
+        })
+        .await;
+        assert_forgery_dropped("payload", |v| flip(v, "/bundle/dsseEnvelope/payload")).await;
+        assert_forgery_dropped("signature", |v| {
+            flip(v, "/bundle/dsseEnvelope/signatures/0/sig")
+        })
+        .await;
+        assert_forgery_dropped("verdict_fields", |v| {
+            v["status"] = "verified".into();
+            v["identity"] = serde_json::json!({"repo": "evil/repo"});
+        })
+        .await;
+        assert_forgery_dropped("emptied_bundle", |v| v["bundle"] = serde_json::json!({})).await;
+    }
+
+    #[tokio::test]
+    async fn edited_bookkeeping_cannot_change_certificate_identity() {
+        let dir = tmp_dir("bookkeeping");
+        let cache_dir = dir.join("cache");
+        let cache = Cache::new(cache_dir.clone());
+        seed(&cache, SHA, Some("cli/cli"), now_secs());
+        edit_entry(&cache_dir, SHA, |v| {
+            v["attestation_id"] = 1.into();
+        });
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(Panics)];
+        let r = resolve_default(
+            SHA,
+            Some("cli/cli"),
+            false,
+            &cache,
+            &providers,
+            offline_only_root,
+        )
+        .await;
+        assert_eq!(r.status, Status::Verified);
+        assert!(r.is_cached_fallback());
+        assert_eq!(r.identity.unwrap().repo.as_deref(), Some("cli/cli"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bundle_under_wrong_hash_and_truncated_or_legacy_entries_are_dropped() {
+        let dir = tmp_dir("bad-cache");
+        let cache_dir = dir.join("cache");
+        let cache = Cache::new(cache_dir.clone());
+        seed(&cache, OTHER, Some("cli/cli"), now_secs());
+        let (providers, calls) = counting(serves_nothing);
+        let r = resolve_default(
+            OTHER,
+            Some("cli/cli"),
+            false,
+            &cache,
+            &providers,
+            embedded_root,
+        )
+        .await;
+        assert_eq!(r.status, Status::NoAttestation);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!cache_dir.join(format!("{OTHER}.json")).exists());
+
+        seed(&cache, SHA, Some("cli/cli"), now_secs());
+        let path = cache_dir.join(format!("{SHA}.json"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, &text[..text.len() / 2]).unwrap();
+        let (providers, calls) = counting(serves_nothing);
+        let r = resolve_default(
+            SHA,
+            Some("cli/cli"),
+            false,
+            &cache,
+            &providers,
+            embedded_root,
+        )
+        .await;
+        assert_eq!(r.status, Status::NoAttestation);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!path.exists());
+
+        let legacy = format!(
+            r#"{{"schema":1,"cached_at":{},"report":{{"status":"verified","file_sha256":"{SHA}"}}}}"#,
+            now_secs()
+        );
+        std::fs::write(&path, &legacy).unwrap();
+        let (providers, calls) = counting(serves_nothing);
+        let r = resolve_default(
+            SHA,
+            Some("cli/cli"),
+            false,
+            &cache,
+            &providers,
+            embedded_root,
+        )
+        .await;
+        assert_eq!(r.status, Status::NoAttestation);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_entry_and_refresh_skip_cache_and_replace_it() {
+        let dir = tmp_dir("ttl-refresh");
+        let cache = Cache::new(dir.join("cache"));
+        seed(&cache, SHA, Some("cli/cli"), now_secs() - 8 * 24 * 3600);
+        let (providers, calls) = counting(serves_the_bundle);
+        let r = resolve_default(
+            SHA,
+            Some("cli/cli"),
+            false,
+            &cache,
+            &providers,
+            embedded_root,
+        )
+        .await;
+        assert_eq!(r.status, Status::Verified);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(cache
+            .get(SHA, Some("cli/cli"), &["github"], now_secs())
+            .is_some());
+
+        let old = now_secs() - 3600;
+        seed(&cache, SHA, Some("cli/cli"), old);
+        let (providers, calls) = counting(serves_the_bundle);
+        let r = resolve_default(
+            SHA,
+            Some("cli/cli"),
+            true,
+            &cache,
+            &providers,
+            embedded_root,
+        )
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(r.status, Status::Verified);
+        assert!(!r.notes.iter().any(|n| n.starts_with(CACHED_NOTE)));
+        assert!(
+            cache
+                .get(SHA, Some("cli/cli"), &["github"], now_secs())
+                .unwrap()
+                .fetched_at
+                > old
+        );
+
+        let failing: Vec<Box<dyn Provider>> = vec![Box::new(FailsWithRateLimit(0))];
+        let r = resolve_default(SHA, Some("cli/cli"), true, &cache, &failing, embedded_root).await;
+        assert_eq!(r.status, Status::LookupFailed);
+        assert!(!r.is_cached_fallback());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_attestation_evicts_and_unusable_root_keeps_or_fails() {
+        let dir = tmp_dir("evict-root");
+        let cache_dir = dir.join("cache");
+        let cache = Cache::new(cache_dir.clone());
+        seed(&cache, SHA, Some("cli/cli"), now_secs());
+        let (providers, _) = counting(serves_nothing);
+        let r = resolve_default(
+            SHA,
+            Some("cli/cli"),
+            true,
+            &cache,
+            &providers,
+            embedded_root,
+        )
+        .await;
+        assert_eq!(r.status, Status::NoAttestation);
+        assert!(!cache_dir.join(format!("{SHA}.json")).exists());
+
+        seed(&cache, SHA, Some("cli/cli"), now_secs());
+        let (providers, calls) = counting(serves_nothing);
+        let r = resolve_default(
+            SHA,
+            Some("cli/cli"),
+            false,
+            &cache,
+            &providers,
+            |offline| async move {
+                if offline {
+                    Err("no root".to_string())
+                } else {
+                    crate::load_embedded_root()
+                }
+            },
+        )
+        .await;
+        assert_eq!(r.status, Status::NoAttestation);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        seed(&cache, SHA, Some("cli/cli"), now_secs());
+        let (providers, _) = counting(serves_nothing);
+        let err = resolve(
+            SHA,
+            Some("cli/cli"),
+            Vec::new(),
+            None,
+            false,
+            Some(&cache),
+            &providers,
+            &|_| async { Err("TUF root load failed".to_string()) },
+            &Hooks::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, CheckError::Failed("TUF root load failed".to_string()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_verification_failed_not_replaced_by_cached_verified() {
+        let dir = tmp_dir("tampered-live");
+        let cache_dir = dir.join("cache");
+        let cache = Cache::new(cache_dir.clone());
+        seed(&cache, SHA, Some("cli/cli"), now_secs());
+        let (tampered, _) = counting(|| {
+            let mut v: serde_json::Value = serde_json::from_str(BUNDLE).unwrap();
+            flip(&mut v, "/dsseEnvelope/signatures/0/sig");
+            Ok(Fetched {
+                bundles: vec![Bundle::from_json(&v.to_string()).unwrap()],
+                ..Fetched::default()
+            })
+        });
+        let r = resolve_default(
+            SHA,
+            Some("cli/cli"),
+            false,
+            &cache,
+            &tampered,
+            embedded_root,
+        )
+        .await;
+        assert_eq!(r.status, Status::VerificationFailed);
+        assert!(!r.is_cached_fallback());
+        assert!(cache_dir.join(format!("{SHA}.json")).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_hanging_lookup() {
+        let dir = tmp_dir("cancel-net");
+        let file = dir.join("a.exe");
+        std::fs::write(&file, b"abc").unwrap();
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(Hang)];
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancel.clone();
+        let hooks = Hooks {
+            on_progress: Some(Box::new(move |p| {
+                if p == Phase::Lookup {
+                    let flag = flag.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(50));
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    });
+                }
+            })),
+            on_note: None,
+            is_cancelled: Some(Box::new(move || {
+                cancel.load(std::sync::atomic::Ordering::Relaxed)
+            })),
+        };
+        let mut req = CheckRequest::new(&file);
+        req.cache_dir = Some(dir.join("cache"));
+        let res = check_with(req, &hooks, embedded_root, Some(&providers)).await;
+        assert_eq!(res.unwrap_err(), CheckError::Cancelled);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
