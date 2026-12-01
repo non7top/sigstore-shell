@@ -4,8 +4,8 @@
 //! embedded in the file is only a claim to compare against.
 
 mod bundle_file;
-pub mod cache;
-pub mod check;
+mod cache;
+mod check;
 mod claim;
 mod claim_format;
 mod elf;
@@ -15,46 +15,45 @@ mod identity;
 mod pe;
 mod provider;
 mod rekor;
-pub mod settings;
+mod settings;
 mod subject;
 mod verify;
 mod web_bundle;
 mod zone;
 
-pub use bundle_file::BundleFile;
-pub use cache::Cache;
 pub use check::{
-    check, check_with, format_epoch, now_secs, plan_providers, remember, CheckError, CheckRequest,
-    CheckResult, Hooks, NoteHook, Phase, CACHED_NOTE,
+    check, clear_cached_result, CheckError, CheckRequest, CheckResult, Hooks, Phase,
+    UNAUTHENTICATED_GITHUB_NOTE,
 };
-pub use claim::{
-    bundle_link, bundle_link_file, read_bundle_url, read_bundle_url_file, read_claim,
-    read_claim_file, Claim, ClaimError,
-};
-pub use claim_format::{ELF_NOTE_NAME, ELF_NOTE_TYPE, ELF_SECTION, PE_KEY};
+pub use claim::{bundle_link_file, bundle_link_host, read_claim_file, Claim, ClaimError};
 #[cfg(feature = "test-fixtures")]
 pub use elf::fixture as elf_fixture;
-pub use github::{valid_repo, GithubProvider};
 pub use identity::Identity;
 #[cfg(feature = "test-fixtures")]
 pub use pe::fixture;
-pub use provider::{Fetched, Provider, ProviderError, RateLimit, StoredBundle};
-pub use rekor::RekorProvider;
-pub use settings::Settings;
-pub use sigstore_verify::trust_root::TrustedRoot;
-pub use sigstore_verify::types::Bundle;
-pub use subject::Subject;
+pub use provider::RateLimit;
+pub use settings::{app_dir, Settings};
 pub use verify::{
-    load_embedded_root, load_trusted_root, load_trusted_root_offline,
-    load_trusted_root_offline_with_policy, load_trusted_root_with_policy, reset_clock,
-    verdict_text, verify_digest, verify_digest_keeping_bundle, verify_file, Judgement, Options,
-    Outcome, Report, RootPolicy, Status, TrustRootSource, CACHED_FALLBACK_NOTE,
+    reset_clock, Judgement, Outcome, Report, Status, TrustRootSource, CACHED_FALLBACK_NOTE,
     EXIT_CACHED_FALLBACK, EXIT_CLAIM_OVERRIDDEN, EXIT_LOOKUP_FAILED, EXIT_MISMATCH,
     EXIT_NOT_CHECKED, EXIT_NO_ATTESTATION, EXIT_SIGNATURE_ONLY, EXIT_UNCONSTRAINED,
     EXIT_VERIFICATION_FAILED, EXIT_VERIFIED,
 };
-pub use web_bundle::{guess_release_bundle_url, WebBundle};
 pub use zone::{referrer_from_zone_identifier, MAX_ZONE_BYTES};
+
+pub(crate) use bundle_file::BundleFile;
+pub(crate) use github::{valid_repo, GithubProvider};
+#[cfg(test)]
+pub(crate) use provider::{Fetched, ProviderError};
+pub(crate) use provider::{Provider, StoredBundle};
+pub(crate) use rekor::RekorProvider;
+pub(crate) use sigstore_verify::trust_root::TrustedRoot;
+pub(crate) use sigstore_verify::types::Bundle;
+pub(crate) use subject::Subject;
+#[cfg(test)]
+pub(crate) use verify::{load_embedded_root, verify_file};
+pub(crate) use verify::{Options, RootPolicy};
+pub(crate) use web_bundle::WebBundle;
 
 /// The release version, from RELEASE_VERSION at build time (the crate version for a local build).
 pub const VERSION: &str = env!("SIGSTORE_SHELL_VERSION");

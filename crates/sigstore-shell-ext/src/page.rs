@@ -1,4 +1,3 @@
-use crate::cache::Cache;
 use crate::dlgtemplate::{
     build, CACHE_RECT, CONTENT_WIDTH, FOOTER_RECT, ICON_FAILED, ICON_NEUTRAL, ICON_SLOT,
     ICON_VERIFIED, ICON_WARNING, IDC_BUNDLE, IDC_CACHE, IDC_CANCEL, IDC_CONSENT, IDC_COPY_SHA,
@@ -13,7 +12,7 @@ use crate::links::{
 use crate::model::{view_in, Claim, Env, Event, Outcome, Rate, State, Tone, View};
 use crate::settings::{app_dir, Settings};
 use crate::worker::{self, JobCtx};
-use provenance_core::{bundle_link_file, read_claim_file, WebBundle};
+use provenance_core::{bundle_link_file, bundle_link_host, clear_cached_result, read_claim_file};
 use std::cell::{Cell, RefCell};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -862,7 +861,7 @@ unsafe fn on_init(hwnd: HWND, psp: *const PROPSHEETPAGEW) {
             .then(|| bundle_link_file(&data.path))
             .flatten()
             .and_then(|url| {
-                let host = WebBundle::from_file_link(&url).ok()?.host().to_string();
+                let host = bundle_link_host(&url)?;
                 Some((url, host))
             });
         ui.downloaded_from = crate::job::download_hint(&data.path);
@@ -1093,7 +1092,7 @@ unsafe fn on_clear(hwnd: HWND, data: &PageData) {
         let State::Done(report) = &ui.state else {
             return;
         };
-        let cleared = Cache::user().is_some_and(|c| c.remove(&report.file_sha256).is_ok());
+        let cleared = clear_cached_result(&report.file_sha256);
         if cleared {
             ui.state = std::mem::replace(&mut ui.state, State::Idle).apply(Event::CacheCleared);
         }

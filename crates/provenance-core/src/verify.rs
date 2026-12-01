@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use sigstore_verify::trust_root::{TrustedRoot, TufConfig, SIGSTORE_PRODUCTION_TRUSTED_ROOT};
 use sigstore_verify::types::{Bundle, Sha256Hash, SignatureContent};
 use sigstore_verify::{VerificationPolicy, Verifier};
+#[cfg(test)]
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -101,22 +102,19 @@ pub async fn load_root(
     }
 }
 
+#[cfg(test)]
 pub async fn load_trusted_root() -> Result<(TrustedRoot, TrustRootSource), String> {
     load_root(false, RootPolicy::Tuf).await
 }
 
-pub async fn load_trusted_root_with_policy(
-    policy: RootPolicy,
-) -> Result<(TrustedRoot, TrustRootSource), String> {
-    load_root(false, policy).await
-}
-
 /// For re-checking a stored bundle with no network: the TUF cache from an earlier online run, which
 /// sigstore-tuf re-verifies from the compiled-in TUF root on every load.
+#[cfg(test)]
 pub async fn load_trusted_root_offline() -> Result<(TrustedRoot, TrustRootSource), String> {
     load_root(true, RootPolicy::Tuf).await
 }
 
+#[cfg(test)]
 pub async fn load_trusted_root_offline_with_policy(
     policy: RootPolicy,
 ) -> Result<(TrustedRoot, TrustRootSource), String> {
@@ -341,6 +339,7 @@ fn verify_bundle(
     Ok((Identity::from_certificate(cert, signed_at), is_prov))
 }
 
+#[cfg(test)]
 pub async fn verify_file(
     path: &Path,
     options: &Options,

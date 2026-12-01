@@ -101,6 +101,7 @@ pub enum CheckError {
 }
 
 /// Plan the provider list for a check.
+#[cfg(test)]
 pub fn plan_providers(
     path: &Path,
     bundle: Option<&Path>,
@@ -175,8 +176,39 @@ pub fn plan_providers_with_notes(
     Ok(ProviderPlan { providers, notes })
 }
 
+pub const UNAUTHENTICATED_GITHUB_NOTE: &str =
+    "GitHub lookup was unauthenticated (60 requests/hour per IP).";
+
+fn pick_token(
+    explicit: Option<String>,
+    gh: Option<String>,
+    github: Option<String>,
+) -> Option<String> {
+    [explicit, gh, github]
+        .into_iter()
+        .flatten()
+        .find(|t| !t.is_empty())
+}
+
+fn resolve_github_token(explicit: Option<String>) -> Option<String> {
+    pick_token(
+        explicit,
+        std::env::var("GH_TOKEN").ok(),
+        std::env::var("GITHUB_TOKEN").ok(),
+    )
+}
+
+/// Remove any cached attestation entry for `sha` from the user's cache directory.
+pub fn clear_cached_result(sha: &str) -> bool {
+    Cache::user().is_some_and(|c| c.remove(sha).is_ok())
+}
+
 /// Run a complete check: hash file, plan providers, check live lookup with fallback to cache.
-pub async fn check(request: CheckRequest, hooks: &Hooks<'_>) -> Result<CheckResult, CheckError> {
+pub async fn check(
+    mut request: CheckRequest,
+    hooks: &Hooks<'_>,
+) -> Result<CheckResult, CheckError> {
+    request.github_token = resolve_github_token(request.github_token);
     let allow_embedded = request.allow_embedded_root;
     check_with(
         request,
@@ -222,6 +254,7 @@ where
         None
     };
 
+    let has_token = request.github_token.as_ref().is_some_and(|t| !t.is_empty());
     let mut plan_notes = Vec::new();
     let planned_providers: Vec<Box<dyn Provider>>;
     let providers = match custom_providers {
@@ -267,7 +300,7 @@ where
         Claim::Absent => None,
     };
 
-    let report = resolve(
+    let mut report = resolve(
         subject.digest(),
         claimed_repo.as_deref(),
         notes,
@@ -279,6 +312,15 @@ where
         hooks,
     )
     .await?;
+
+    let github_planned = providers.iter().any(|p| p.name() == "github");
+    if !has_token
+        && !report.is_cached_fallback()
+        && github_planned
+        && report.status != Status::NotChecked
+    {
+        report.notes.push(UNAUTHENTICATED_GITHUB_NOTE.to_string());
+    }
 
     let judgement = report.judge();
     Ok(CheckResult { report, judgement })
@@ -1412,5 +1454,255 @@ mod tests {
         let res = check_with(req, &hooks, embedded_root, Some(&providers)).await;
         assert_eq!(res.unwrap_err(), CheckError::Cancelled);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_request_produces_identical_provider_order_and_result() {
+        let dir = tmp_dir("parity-req");
+        let file = dir.join("app.exe");
+        let pe = crate::pe::fixture::pe_with_version_strings(&[("ProvenanceRepo", "cli/cli")]);
+        std::fs::write(&file, pe).unwrap();
+        let sidecar = dir.join("app.exe.sigstore");
+        std::fs::write(&sidecar, BUNDLE).unwrap();
+        let link = "https://github.com/cli/cli/releases/download/v1.0/app.exe";
+
+        let plan_cli =
+            plan_providers_with_notes(&file, None, None, true, true, Some(link), None).unwrap();
+        let plan_ext =
+            plan_providers_with_notes(&file, None, None, true, true, Some(link), None).unwrap();
+        let names_cli: Vec<&str> = plan_cli.providers.iter().map(|p| p.name()).collect();
+        let names_ext: Vec<&str> = plan_ext.providers.iter().map(|p| p.name()).collect();
+        assert_eq!(
+            names_cli,
+            vec!["github", "bundle-file", "web-bundle", "rekor-v1"]
+        );
+        assert_eq!(names_cli, names_ext);
+
+        let mut req_cli = CheckRequest::new(&file);
+        req_cli.bundle = Some(sidecar.clone());
+        req_cli.rekor = Some(true);
+        req_cli.web_bundle = Some(true);
+        req_cli.cache_dir = Some(dir.join("cache-cli"));
+
+        let mut req_ext = CheckRequest::new(&file);
+        req_ext.bundle = Some(sidecar);
+        req_ext.rekor = Some(true);
+        req_ext.web_bundle = Some(true);
+        req_ext.cache_dir = Some(dir.join("cache-ext"));
+
+        // custom_providers = None exercises check_with's own plan_providers_with_notes path.
+        let res_cli = check_with(req_cli, &Hooks::default(), embedded_root, None)
+            .await
+            .unwrap();
+        let res_ext = check_with(req_ext, &Hooks::default(), embedded_root, None)
+            .await
+            .unwrap();
+
+        assert_eq!(res_cli.report.status, Status::VerificationFailed);
+        assert_eq!(res_cli.report.notes, res_ext.report.notes);
+        assert_eq!(res_cli.judgement, res_ext.judgement);
+        assert_eq!(res_cli.report.status, res_ext.report.status);
+        assert_eq!(res_cli.report.file_sha256, res_ext.report.file_sha256);
+        assert_eq!(res_cli.report.claimed_repo, res_ext.report.claimed_repo);
+        assert_eq!(res_cli.report.queried_repo, res_ext.report.queried_repo);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_reads_updated_claim_after_file_changes() {
+        let dir = tmp_dir("file-changed");
+        let file = dir.join("app.exe");
+        let old_pe = crate::pe::fixture::pe_with_version_strings(&[("ProvenanceRepo", "old/repo")]);
+        let old_sha = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&old_pe))
+        };
+        std::fs::write(&file, old_pe).unwrap();
+
+        let (providers, _) = counting(serves_nothing);
+        let mut req_old = CheckRequest::new(&file);
+        req_old.rekor = Some(false);
+        req_old.web_bundle = Some(false);
+        req_old.cache_dir = Some(dir.join("cache"));
+        let res_old = check_with(req_old, &Hooks::default(), embedded_root, Some(&providers))
+            .await
+            .unwrap();
+        assert_eq!(res_old.report.claimed_repo.as_deref(), Some("old/repo"));
+        assert_eq!(res_old.report.file_sha256, old_sha);
+
+        let new_pe = crate::pe::fixture::pe_with_version_strings(&[("ProvenanceRepo", "new/repo")]);
+        let new_sha = {
+            use sha2::Digest;
+            hex::encode(sha2::Sha256::digest(&new_pe))
+        };
+        std::fs::write(&file, new_pe).unwrap();
+
+        let mut req_new = CheckRequest::new(&file);
+        req_new.rekor = Some(false);
+        req_new.web_bundle = Some(false);
+        req_new.cache_dir = Some(dir.join("cache"));
+
+        let res_new = check_with(req_new, &Hooks::default(), embedded_root, Some(&providers))
+            .await
+            .unwrap();
+        assert_eq!(res_new.report.claimed_repo.as_deref(), Some("new/repo"));
+        assert_eq!(res_new.report.queried_repo.as_deref(), Some("new/repo"));
+        assert_eq!(res_new.report.file_sha256, new_sha);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_github_lookup_is_noted_in_report() {
+        let dir = tmp_dir("unauth-note");
+        let file = dir.join("app.exe");
+        let pe = crate::pe::fixture::pe_with_version_strings(&[("ProvenanceRepo", "cli/cli")]);
+        std::fs::write(&file, pe).unwrap();
+
+        let (providers, _) = counting(serves_nothing);
+        let mut req = CheckRequest::new(&file);
+        req.rekor = Some(false);
+        req.web_bundle = Some(false);
+        req.cache_dir = Some(dir.join("cache"));
+        let res_unauth = check_with(req, &Hooks::default(), embedded_root, Some(&providers))
+            .await
+            .unwrap();
+        assert!(res_unauth
+            .report
+            .notes
+            .iter()
+            .any(|n| n == UNAUTHENTICATED_GITHUB_NOTE));
+
+        let mut req_auth = CheckRequest::new(&file);
+        req_auth.rekor = Some(false);
+        req_auth.web_bundle = Some(false);
+        req_auth.github_token = Some("ghp_testtoken".into());
+        req_auth.cache_dir = Some(dir.join("cache"));
+        let res_auth = check_with(req_auth, &Hooks::default(), embedded_root, Some(&providers))
+            .await
+            .unwrap();
+        assert!(!res_auth
+            .report
+            .notes
+            .iter()
+            .any(|n| n == UNAUTHENTICATED_GITHUB_NOTE));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn serves_sums_bundle() -> Result<Fetched, ProviderError> {
+        let json = include_str!("../tests/fixtures/SHA256SUMS.cosign.bundle");
+        Ok(Fetched {
+            bundles: vec![Bundle::from_json(json).unwrap()],
+            attestation_ids: vec![Some(1)],
+            ..Fetched::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_github_verified_and_mismatch_and_cached_notes() {
+        let dir = tmp_dir("unauth-verdict");
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/SHA256SUMS");
+        let cache_dir = dir.join("cache");
+        let (providers, _) = counting(serves_sums_bundle);
+
+        // Verified via github without token: note must be present.
+        let mut req_ver = CheckRequest::new(&file);
+        req_ver.repo = Some("non7top/sigstore-shell".into());
+        req_ver.rekor = Some(false);
+        req_ver.web_bundle = Some(false);
+        req_ver.cache_dir = Some(cache_dir.clone());
+        let res_ver = check_with(req_ver, &Hooks::default(), embedded_root, Some(&providers))
+            .await
+            .unwrap();
+        assert_eq!(res_ver.report.status, Status::Verified);
+        assert_eq!(res_ver.report.provider.as_deref(), Some("github"));
+        assert!(res_ver
+            .report
+            .notes
+            .iter()
+            .any(|n| n == UNAUTHENTICATED_GITHUB_NOTE));
+
+        // Cached fallback without token: note must NOT be present.
+        let failing: Vec<Box<dyn Provider>> = vec![Box::new(FailsWithRateLimit(0))];
+        let mut req_cached = CheckRequest::new(&file);
+        req_cached.repo = Some("non7top/sigstore-shell".into());
+        req_cached.rekor = Some(false);
+        req_cached.web_bundle = Some(false);
+        req_cached.cache_dir = Some(cache_dir.clone());
+        let res_cached = check_with(req_cached, &Hooks::default(), embedded_root, Some(&failing))
+            .await
+            .unwrap();
+        assert!(res_cached.report.is_cached_fallback());
+        assert!(!res_cached
+            .report
+            .notes
+            .iter()
+            .any(|n| n == UNAUTHENTICATED_GITHUB_NOTE));
+
+        // Mismatch via github without token: note must be present.
+        let mut req_mis = CheckRequest::new(&file);
+        req_mis.repo = Some("other/repo".into());
+        req_mis.rekor = Some(false);
+        req_mis.web_bundle = Some(false);
+        req_mis.cache_dir = Some(dir.join("cache-mis"));
+        let res_mis = check_with(req_mis, &Hooks::default(), embedded_root, Some(&providers))
+            .await
+            .unwrap();
+        assert_eq!(res_mis.report.status, Status::Mismatch);
+        assert_eq!(res_mis.report.provider.as_deref(), Some("github"));
+        assert!(res_mis
+            .report
+            .notes
+            .iter()
+            .any(|n| n == UNAUTHENTICATED_GITHUB_NOTE));
+
+        // LookupFailed via github without token and no cache entry: note must be present.
+        let mut req_fail = CheckRequest::new(&file);
+        req_fail.repo = Some("non7top/sigstore-shell".into());
+        req_fail.rekor = Some(false);
+        req_fail.web_bundle = Some(false);
+        req_fail.cache_dir = Some(dir.join("cache-empty"));
+        let res_fail = check_with(req_fail, &Hooks::default(), embedded_root, Some(&failing))
+            .await
+            .unwrap();
+        assert_eq!(res_fail.report.status, Status::LookupFailed);
+        assert!(!res_fail.report.is_cached_fallback());
+        assert!(res_fail
+            .report
+            .notes
+            .iter()
+            .any(|n| n == UNAUTHENTICATED_GITHUB_NOTE));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pick_token_precedence_and_empty_handling() {
+        assert_eq!(
+            pick_token(Some("exp".into()), Some("gh".into()), Some("github".into())).as_deref(),
+            Some("exp")
+        );
+        assert_eq!(
+            pick_token(None, Some("gh".into()), Some("github".into())).as_deref(),
+            Some("gh")
+        );
+        assert_eq!(
+            pick_token(
+                Some(String::new()),
+                Some(String::new()),
+                Some("github".into())
+            )
+            .as_deref(),
+            Some("github")
+        );
+        assert_eq!(
+            pick_token(
+                Some(String::new()),
+                Some(String::new()),
+                Some(String::new())
+            ),
+            None
+        );
+        assert_eq!(pick_token(None, None, None), None);
     }
 }

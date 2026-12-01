@@ -59,10 +59,6 @@ impl Cache {
         app_dir().map(|d| Self::new(d.join("cache")))
     }
 
-    pub fn dir(&self) -> &std::path::Path {
-        &self.dir
-    }
-
     fn path(&self, sha: &str) -> Option<PathBuf> {
         valid_hash(sha).then(|| self.dir.join(format!("{sha}.json")))
     }

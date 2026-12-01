@@ -649,7 +649,12 @@ mod tests {
             Claim::from_read(Ok(Some("a/../b".into()))),
             Claim::Invalid("a/../b".into())
         );
-        let err = provenance_core::read_claim(b"MZ").unwrap_err();
+        let dir = std::env::temp_dir().join(format!("ssx-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.exe");
+        std::fs::write(&bad, b"MZ").unwrap();
+        let err = provenance_core::read_claim_file(&bad).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(
             Claim::from_read(Err(err.clone())),
             Claim::Unreadable(err.to_string())
@@ -1025,10 +1030,7 @@ mod tests {
     #[test]
     fn the_no_attestation_note_is_not_repeated_under_the_headline() {
         let mut r = report(Status::NoAttestation);
-        r.notes = vec![
-            provenance_core::verdict_text(&r, None).unwrap(),
-            "github: something else".into(),
-        ];
+        r.notes = vec![r.judge().headline, "github: something else".into()];
         let v = view(&Claim::Absent, &State::Done(Box::new(r)), true);
         assert_eq!(v.notes, ["github: something else"]);
     }
