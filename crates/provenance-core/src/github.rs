@@ -70,14 +70,15 @@ impl GithubProvider {
     }
 
     pub fn with_base(token: Option<String>, base: &str) -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!(
-                "sigstore-shell/",
-                env!("SIGSTORE_SHELL_VERSION"),
-                " (commit ",
-                env!("SIGSTORE_SHELL_COMMIT"),
-                ")"
-            ))
+        Self::with_base_and_timeout(token, base, crate::http::TIMEOUT)
+    }
+
+    pub(crate) fn with_base_and_timeout(
+        token: Option<String>,
+        base: &str,
+        timeout: Duration,
+    ) -> Self {
+        let client = crate::http::client_builder_with_timeout(timeout)
             .build()
             .expect("static client config");
         Self {
@@ -541,5 +542,30 @@ mod tests {
         assert_eq!(r.remaining, Some(59));
         assert_eq!(r.reset_epoch, Some(1_700_000_000));
         assert_eq!(r.resource.as_deref(), Some("core"));
+    }
+
+    #[tokio::test]
+    async fn github_provider_times_out_on_hanging_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _handle = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+
+        let gp = GithubProvider::with_base_and_timeout(
+            None,
+            &format!("http://{addr}"),
+            Duration::from_millis(100),
+        );
+        let err = gp
+            .fetch(&"a".repeat(64), Some("cli/cli"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProviderError::Failed { .. }),
+            "expected ProviderError::Failed on timeout, got: {err:?}"
+        );
     }
 }

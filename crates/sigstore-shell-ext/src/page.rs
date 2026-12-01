@@ -107,6 +107,7 @@ impl Mailbox {
 struct Ui {
     claim: Claim,
     rekor: bool,
+    web_bundle_enabled: bool,
     /// From the file's Zone.Identifier stream; shown as unverified, used for nothing else.
     downloaded_from: Option<String>,
     /// The file's own bundle link and its host, kept only when the web-bundle setting is on and the link is https.
@@ -162,6 +163,7 @@ pub fn create(path: PathBuf) -> Result<HPROPSHEETPAGE> {
         ui: RefCell::new(Ui {
             claim: Claim::Absent,
             rekor: false,
+            web_bundle_enabled: false,
             downloaded_from: None,
             web_bundle: None,
             state: State::Idle,
@@ -854,6 +856,7 @@ unsafe fn on_init(hwnd: HWND, psp: *const PROPSHEETPAGEW) {
         ui.claim = Claim::from_read(read_claim_file(&data.path));
         let settings = app_dir().map(|d| Settings::load(&d)).unwrap_or_default();
         ui.rekor = settings.rekor;
+        ui.web_bundle_enabled = settings.web_bundle;
         ui.web_bundle = settings
             .web_bundle
             .then(|| bundle_link_file(&data.path))
@@ -1065,9 +1068,8 @@ unsafe fn start(hwnd: HWND, data: &PageData, refresh: bool, bundle: Option<PathB
         JobCtx {
             job,
             path: data.path.clone(),
-            claimed_repo: ui.claim.repo().map(str::to_string),
             rekor: ui.rekor,
-            web_bundle_url: ui.web_bundle.as_ref().map(|(url, _)| url.clone()),
+            web_bundle: ui.web_bundle_enabled,
             bundle,
             refresh,
             cancel: ui.cancel.clone(),

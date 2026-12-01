@@ -10,6 +10,7 @@ mod claim;
 mod claim_format;
 mod elf;
 mod github;
+mod http;
 mod identity;
 mod pe;
 mod provider;

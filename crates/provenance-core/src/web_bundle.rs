@@ -3,11 +3,8 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::Url;
 use sigstore_verify::types::Bundle;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
 
 const MAX_BUNDLE_BYTES: usize = 4 << 20;
-const MAX_REDIRECTS: usize = 5;
-const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A bundle downloaded from an https URL the user gave. It is only a candidate: it goes through
 /// the same verification as any other, so neither the URL nor the host proves anything.
@@ -42,21 +39,13 @@ impl WebBundle {
         if public_only {
             redirect_target_allowed(&parsed, true)?;
         }
-        let mut builder = reqwest::Client::builder();
+        let mut builder = crate::http::client_builder();
         if public_only {
             builder = builder.dns_resolver(PublicOnly);
         }
         let client = builder
-            .user_agent(concat!(
-                "sigstore-shell/",
-                env!("SIGSTORE_SHELL_VERSION"),
-                " (commit ",
-                env!("SIGSTORE_SHELL_COMMIT"),
-                ")"
-            ))
-            .timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() >= MAX_REDIRECTS {
+                if attempt.previous().len() >= crate::http::MAX_REDIRECTS {
                     attempt.error("too many redirects")
                 } else if !scheme_allowed(attempt.url(), https_only) {
                     attempt.error("redirected to a URL that is not https")
