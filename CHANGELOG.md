@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.5.0](https://github.com/non7top/sigstore-shell/compare/v0.4.2...v0.5.0) (2026-12-01)
+
+
+### Features
+
+* **core,cli,ext:** unify judgement via Report::judge() and wire CLI to settings, cache, and --refresh ([2b1e151](https://github.com/non7top/sigstore-shell/commit/2b1e1515ade1370314a95d239604301974306f11))
+* **core,cli,ext:** unify judgement via Report::judge() and wire CLI to settings, cache, and --refresh ([74bfc8d](https://github.com/non7top/sigstore-shell/commit/74bfc8d1e52f87f0aa41326d8110906c62565d2f))
+* **core,cli:** require the certificate to carry a given repository or owner id ([34492c0](https://github.com/non7top/sigstore-shell/commit/34492c05e93803fdaff150262c6ed5d62c51ed79))
+* **core,cli:** require the certificate to carry a given repository or owner id ([d4bf947](https://github.com/non7top/sigstore-shell/commit/d4bf947e18c0c2683795fc596cf5240e5204a38a))
+
+
+### Bug Fixes
+
+* **core:** name a repository only for GitHub Actions certificates and show repo and owner ids ([07a0255](https://github.com/non7top/sigstore-shell/commit/07a02553e7b436c507121d9439ab230653d17706))
+* **core:** name a repository only for GitHub Actions certificates and show repo and owner ids ([f2e88ec](https://github.com/non7top/sigstore-shell/commit/f2e88ecd095292a80a44f2105db3f48e89cb81df))
+
 ## [0.4.2](https://github.com/non7top/sigstore-shell/compare/v0.4.1...v0.4.2) (2026-11-30)
 
 
