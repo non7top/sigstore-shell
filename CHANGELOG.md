@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.5.0](https://github.com/non7top/sigstore-shell/compare/v0.4.2...v0.5.0) (2026-12-08)
+
+
+### Features
+
+* **core,cli,ext:** unify judgement via Report::judge() and wire CLI to settings, cache, and --refresh ([2b1e151](https://github.com/non7top/sigstore-shell/commit/2b1e1515ade1370314a95d239604301974306f11))
+* **core,cli,ext:** unify judgement via Report::judge() and wire CLI to settings, cache, and --refresh ([74bfc8d](https://github.com/non7top/sigstore-shell/commit/74bfc8d1e52f87f0aa41326d8110906c62565d2f))
+* **core,cli:** require the certificate to carry a given repository or owner id ([34492c0](https://github.com/non7top/sigstore-shell/commit/34492c05e93803fdaff150262c6ed5d62c51ed79))
+* **core,cli:** require the certificate to carry a given repository or owner id ([d4bf947](https://github.com/non7top/sigstore-shell/commit/d4bf947e18c0c2683795fc596cf5240e5204a38a))
+
+
+### Bug Fixes
+
+* **core:** name a repository only for GitHub Actions certificates and show repo and owner ids ([07a0255](https://github.com/non7top/sigstore-shell/commit/07a02553e7b436c507121d9439ab230653d17706))
+* **core:** name a repository only for GitHub Actions certificates and show repo and owner ids ([f2e88ec](https://github.com/non7top/sigstore-shell/commit/f2e88ecd095292a80a44f2105db3f48e89cb81df))
+* **scoop:** fail the manifest tests when a container fails ([6de4b7b](https://github.com/non7top/sigstore-shell/commit/6de4b7b78c750ce343eb1b3da8c5f2a6930133af))
+* **scoop:** fail the manifest tests when a container fails and test the commit that is checked out ([a56e692](https://github.com/non7top/sigstore-shell/commit/a56e692a584a09f9257235d80790a8faf0b51047))
+
+
+### Dependencies
+
+* bump rust-toolchain from 1.100.0 to 1.100.1 ([abb3951](https://github.com/non7top/sigstore-shell/commit/abb39512e9e68648fd30778fdcf90dddfe0b29d7))
+* bump the cargo group with 2 updates ([6962696](https://github.com/non7top/sigstore-shell/commit/69626969263c8b9455a733abb7370ef929f7c144))
+* bump the github-actions group with 2 updates ([8cb0ede](https://github.com/non7top/sigstore-shell/commit/8cb0eded2d16fc8d4db1286811774379906ee2a1))
+
 ## [0.4.2](https://github.com/non7top/sigstore-shell/compare/v0.4.1...v0.4.2) (2026-11-30)
 
 
