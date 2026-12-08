@@ -102,6 +102,9 @@ jobs:
       - name: Run the Scoop bucket tests
         run: |
           $env:SCOOP_HOME = Convert-Path 'scoop_core'
+          # BuildHelpers diffs GITHUB_SHA against its parent. Under workflow_run that is the caller's default
+          # branch tip, which the checkout of another ref does not contain, so use the commit that is tested.
+          $env:GITHUB_SHA = (git rev-parse HEAD)
           $wrapper = Join-Path $env:RUNNER_TEMP 'bucket.Tests.ps1'
           Set-Content -Path $wrapper -Value @(
               'param([String] $BucketPath)',
@@ -113,7 +116,8 @@ jobs:
               Output = @{ Verbosity = 'Detailed' }
           }
           $result = Invoke-Pester -Configuration $config
-          exit $result.FailedCount
+          # A container that fails to discover its tests adds nothing to FailedCount, so check the overall result.
+          if ($result.Result -ne 'Passed') { exit 1 }
       - name: Check that checkver finds the current version
         if: matrix.shell == 'pwsh'
         run: |
