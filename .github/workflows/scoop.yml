@@ -241,9 +241,27 @@ jobs:
         run: |
           $changed = @(git status --porcelain --untracked-files=no -- $env:BUCKET_DIR | ForEach-Object { $_.Substring(3) })
           if ($changed.Count -eq 0) { Write-Host 'Nothing to update'; exit 0 }
-          $names = ($changed | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) }) -join ', '
-          $versions = ($changed | ForEach-Object { (Get-Content $_ -Raw | ConvertFrom-Json).version }) -join ', '
-          $title = "chore(scoop): update $names to $versions"
+          $lines = @()
+          $pairs = @()
+          foreach ($f in $changed) {
+              $name = [IO.Path]::GetFileNameWithoutExtension($f)
+              $new = (Get-Content $f -Raw | ConvertFrom-Json).version
+              $oldText = (git show "HEAD:$f" 2>$null) -join "`n"
+              $old = if ($oldText) { ($oldText | ConvertFrom-Json).version } else { 'none' }
+              $pairs += "$name to $new"
+              $lines += "- ${name}: $old -> $new"
+          }
+          $noun = if ($changed.Count -eq 1) { 'manifest' } else { 'manifests' }
+          $title = "chore(scoop): update bucket $noun $($pairs -join ', ')"
+          $body = @(
+              'Opened by the autoupdate job of the reusable Scoop workflow: checkver -Update changed these bucket manifests.',
+              '',
+              $lines,
+              '',
+              'The new release assets were checked against the attested SHA256SUMS of their release before this PR was opened.'
+          ) | ForEach-Object { $_ }
+          $bodyFile = Join-Path $env:RUNNER_TEMP 'scoop-autoupdate-body.md'
+          Set-Content -Path $bodyFile -Value $body -Encoding utf8
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git switch -c scoop-autoupdate
@@ -253,8 +271,8 @@ jobs:
           git push origin HEAD:refs/heads/scoop-autoupdate --force
           $open = gh pr list --head scoop-autoupdate --state open --json number --jq '.[0].number'
           if ($open) {
-              gh pr edit $open --title $title
+              gh pr edit $open --title $title --body-file $bodyFile
           } else {
-              gh pr create --head scoop-autoupdate --title $title --body 'Opened by the autoupdate job in the reusable Scoop workflow: checkver -Update rewrote the manifests listed in the title.'
+              gh pr create --head scoop-autoupdate --title $title --body-file $bodyFile
           }
           @('updated=true', "sha=$sha") | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
