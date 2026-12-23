@@ -55,7 +55,7 @@ jobs:
       - name: Predict next version
         id: predict
         if: github.event_name == 'pull_request'
-        uses: non7top/release-please-forecast@44fd4e55179855b4182292cf96fe7c6ce5bfe227 # v1.7.1
+        uses: non7top/release-please-forecast@328ddec7835fff929ab0d418559db5a38c1fe473 # v1.10.1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           post-comment: 'false'
